@@ -10994,6 +10994,8 @@ impl SessionManager {
     status: TaskStatus,
     priority: TaskPriority,
     assignee: Option<AccountKey>,
+    due_at_ms: Option<u64>,
+    auto_dispatch: bool,
   ) -> Result<ManagerSnapshot, String> {
     let clean_title: String = title.trim().chars().take(160).collect();
     if clean_title.is_empty() {
@@ -11026,6 +11028,8 @@ impl SessionManager {
         status,
         priority,
         assignee,
+        due_at_ms,
+        auto_dispatch,
         created_at_ms,
         updated_at_ms: now,
       };
@@ -11037,6 +11041,8 @@ impl SessionManager {
         status,
         priority,
         assignee,
+        due_at_ms,
+        auto_dispatch,
         created_at_ms: now,
         updated_at_ms: now,
       });
@@ -11096,6 +11102,7 @@ impl SessionManager {
         .ok_or_else(|| "Task not found".to_string())?;
       let task = &mut locked.store.group_chats[idx].tasks[pos];
       task.status = TaskStatus::InProgress;
+      task.auto_dispatch = false;
       task.updated_at_ms = now_ms();
       let priority_label = format!("{:?}", task.priority);
       let mut body = format!("[Task | Priority: {priority_label}] {}", task.title);
@@ -11261,6 +11268,22 @@ impl SessionManager {
           let snap = Self::snapshot_from_locked(&locked);
           self.emit_snapshot(&app, &snap);
         }
+      }
+      let due_tasks: Vec<(String, String)> = {
+        let locked = self.inner.lock().await;
+        let now = now_ms();
+        let mut out = Vec::new();
+        for g in &locked.store.group_chats {
+          for t in &g.tasks {
+            if t.auto_dispatch && t.status == TaskStatus::Todo && t.due_at_ms.is_some_and(|d| now >= d) {
+              out.push((g.id.clone(), t.id.clone()));
+            }
+          }
+        }
+        out
+      };
+      for (gid, tid) in due_tasks {
+        let _ = self.dispatch_group_task(&app, gid, tid).await;
       }
     }
   }

@@ -699,12 +699,24 @@ async fn upsert_group_task(
   status: TaskStatus,
   priority: TaskPriority,
   assignee: Option<AccountKey>,
+  due_at_ms: Option<u64>,
+  auto_dispatch: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("Only manager window can manage group tasks".to_string());
   }
   mgr
-    .upsert_group_task(group_id, id, title, description, status, priority, assignee)
+    .upsert_group_task(
+      group_id,
+      id,
+      title,
+      description,
+      status,
+      priority,
+      assignee,
+      due_at_ms,
+      auto_dispatch.unwrap_or(false),
+    )
     .await
 }
 

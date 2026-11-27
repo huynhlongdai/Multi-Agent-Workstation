@@ -139,6 +139,8 @@ type ModalMode =
       statusDraft: TaskStatus;
       priorityDraft: TaskPriority;
       assigneeDraft: string;
+      dueDraft: string;
+      autoDispatchDraft: boolean;
       error?: string;
       saving?: boolean;
     }
@@ -362,6 +364,7 @@ let modal: ModalMode = { kind: "none" };
 let optimisticSwitching: AccountKey | null = null;
 let busy = false;
 let viewMode: "provider" | "groups" = "provider";
+let groupStageTab: "chat" | "board" = "chat";
 let lastGroupListScroll = 0;
 let shouldAnimateModal = false;
 let modalOverlayScrollTop = 0;
@@ -2386,6 +2389,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 ${memberOptions}
               </select>
             </div>
+            <div class="sync-inline-row">
+              <input id="task-due-input" class="modal-input" type="datetime-local" title="Due / Scheduled Time" value="${escapeHtml(tModal.dueDraft)}" ${saving ? "disabled" : ""} />
+              <label class="modal-check-row" style="margin:0;">
+                <input id="task-autodispatch-check" type="checkbox" ${tModal.autoDispatchDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+                <span>Auto-dispatch at due time</span>
+              </label>
+            </div>
             <div class="skill-editor-actions">
               ${tModal.editingId ? `<button id="task-cancel-edit-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>Cancel Edit</button>` : ""}
               <button id="task-save-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>${saving ? "Saving..." : tModal.editingId ? "Update Task" : "+ Create Task"}</button>
@@ -2936,6 +2946,13 @@ async function openVaultModal(editRes?: SharedResourceRecord): Promise<void> {
   });
 }
 
+function toLocalDatetimeInput(ms?: number | null): string {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 async function openGroupTasksModal(group: GroupChatRecord, editTask?: GroupTaskRecord): Promise<void> {
   await setModal({
     kind: "group-tasks",
@@ -2946,6 +2963,8 @@ async function openGroupTasksModal(group: GroupChatRecord, editTask?: GroupTaskR
     statusDraft: editTask?.status ?? "todo",
     priorityDraft: editTask?.priority ?? "medium",
     assigneeDraft: editTask?.assignee ? `${editTask.assignee.providerId}|${editTask.assignee.uuid}` : "",
+    dueDraft: toLocalDatetimeInput(editTask?.dueAtMs),
+    autoDispatchDraft: Boolean(editTask?.autoDispatch),
   });
 }
 
@@ -3555,7 +3574,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             : `
           <button id="group-new-topic-btn" class="btn" type="button" title="Start a fresh topic with clean web sessions">New Topic</button>
           ${canPinRound ? `<button id="group-pin-round-btn" class="btn knowledge-btn" type="button" title="Summarize and append latest round replies to shared context">${ICON_PIN}<span>Save Round Summary</span></button>` : ""}
-          <button id="group-tasks-btn" class="btn" type="button" title="Group Task Board">📋 Tasks ${(activeGroup.tasks?.length ?? 0) > 0 ? `<span class="count-badge">${activeGroup.tasks?.length}</span>` : ""}</button>
+          <button id="group-tasks-btn" class="btn ${groupStageTab === "board" ? "primary" : ""}" type="button" title="Toggle Full-Width Task Board">${groupStageTab === "board" ? "💬 Back to Chat" : `📋 Task Board ${(activeGroup.tasks?.length ?? 0) > 0 ? `<span class="count-badge">${activeGroup.tasks?.length}</span>` : ""}`}</button>
           <button id="group-roles-btn" class="btn" type="button" title="Assign Member Roles">🎭 Roles</button>
           <button id="group-knowledge-btn" class="btn knowledge-btn" type="button">Context &amp; Skills ${knowledgeCount > 0 ? `<span class="count-badge">${knowledgeCount}</span>` : ""}</button>
           <button id="group-edit-members-btn" class="btn" type="button">Edit Members</button>
@@ -3563,6 +3582,10 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             `}
         </div>
       </div>
+      ${
+        groupStageTab === "board"
+          ? renderGroupKanbanBoard(state, activeGroup)
+          : `
       <div class="group-messages">${msgsHtml}</div>
       <div class="group-composer">
         <div class="group-workflow-bar">
@@ -3656,7 +3679,89 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           </div>
         </div>
       </div>
+          `
+      }
     </main>
+  `;
+}
+
+function formatTaskTimeShort(ms?: number | null): string {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function renderGroupKanbanBoard(state: ManagerSnapshot, group: GroupChatRecord): string {
+  const tasks = group.tasks ?? [];
+  const cols: Array<{ status: TaskStatus; label: string; nextStatus: TaskStatus | null; nextLabel: string }> = [
+    { status: "todo", label: "📋 Todo", nextStatus: "in_progress", nextLabel: "Start →" },
+    { status: "in_progress", label: "⚡ In Progress", nextStatus: "review", nextLabel: "Review →" },
+    { status: "review", label: "👀 Review", nextStatus: "done", nextLabel: "Done →" },
+    { status: "done", label: "✅ Done", nextStatus: null, nextLabel: "" },
+  ];
+
+  const colsHtml = cols
+    .map((col) => {
+      const colTasks = tasks.filter((t) => t.status === col.status);
+      const cardsHtml =
+        colTasks.length === 0
+          ? `<div class="group-picker-empty" style="padding:14px 6px;">No tasks</div>`
+          : colTasks
+              .map((t) => {
+                const assigneeMeta = t.assignee ? resolveMemberMeta(state, t.assignee) : null;
+                const roleText = t.assignee
+                  ? (group.memberRoles ?? []).find((r) => sameAccountKey(r.member, t.assignee!))?.role
+                  : null;
+                const createdStr = formatTaskTimeShort(t.createdAtMs);
+                const dueStr = t.dueAtMs ? formatTaskTimeShort(t.dueAtMs) : "";
+                return `
+                  <div class="kanban-card">
+                    <div class="kanban-card-title">${escapeHtml(t.title)}</div>
+                    ${t.description ? `<div class="kanban-card-desc">${escapeHtml(t.description)}</div>` : ""}
+                    <div class="kanban-card-meta">
+                      <span class="proxy-pill">${escapeHtml(t.priority.toUpperCase())}</span>
+                      ${assigneeMeta ? `<span class="shortcut-pill">@${escapeHtml(assigneeMeta.alias)}${roleText ? ` · ${escapeHtml(roleText)}` : ""}</span>` : `<span class="shortcut-pill">All Members</span>`}
+                    </div>
+                    <div class="kanban-card-meta">
+                      ${createdStr ? `<span>🕒 ${escapeHtml(createdStr)}</span>` : ""}
+                      ${dueStr ? `<span class="notes-pill">⏰ Due: ${escapeHtml(dueStr)}${t.autoDispatch ? " (Auto)" : ""}</span>` : ""}
+                    </div>
+                    <div class="kanban-card-actions">
+                      <button class="mini-btn primary-text" data-board-dispatch-id="${escapeHtml(t.id)}" type="button">🚀 Send to Agent</button>
+                      ${col.nextStatus ? `<button class="mini-btn" data-board-move-id="${escapeHtml(t.id)}" data-board-move-status="${col.nextStatus}" type="button">${col.nextLabel}</button>` : ""}
+                      <button class="mini-btn" data-board-edit-id="${escapeHtml(t.id)}" type="button">Edit</button>
+                      <button class="mini-btn danger-text" data-board-delete-id="${escapeHtml(t.id)}" type="button">Del</button>
+                    </div>
+                  </div>
+                `;
+              })
+              .join("");
+      return `
+        <div class="kanban-col">
+          <div class="kanban-col-head">
+            <span>${col.label}</span>
+            <span class="count-badge">${colTasks.length}</span>
+          </div>
+          <div class="kanban-col-list">${cardsHtml}</div>
+        </div>
+      `;
+    })
+    .join("");
+
+  return `
+    <div class="kanban-board-wrap">
+      <div class="kanban-toolbar">
+        <div>
+          <strong style="font-size:14px;">📋 Task Board · ${escapeHtml(group.name)}</strong>
+          <span class="modal-hint" style="margin-left:8px;">Manage tasks, set due times, and dispatch directly to Agents.</span>
+        </div>
+        <div style="display:flex;gap:8px;">
+          <button id="board-new-task-btn" class="btn primary" type="button">+ New Task</button>
+        </div>
+      </div>
+      <div class="kanban-columns">${colsHtml}</div>
+    </div>
   `;
 }
 
@@ -3936,13 +4041,73 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
-  document.querySelector("#group-tasks-btn")?.addEventListener("click", async () => {
+  document.querySelector("#group-tasks-btn")?.addEventListener("click", () => {
+    groupStageTab = groupStageTab === "board" ? "chat" : "board";
+    render();
+  });
+
+  document.querySelector("#board-new-task-btn")?.addEventListener("click", async () => {
     const activeGroup = state.activeGroupId
       ? state.groupChats.find((g) => g.id === state.activeGroupId)
       : undefined;
     if (activeGroup) {
       await openGroupTasksModal(activeGroup);
     }
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-board-dispatch-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const tid = btn.dataset.boardDispatchId;
+      const gid = state.activeGroupId;
+      if (!tid || !gid) return;
+      groupStageTab = "chat";
+      await callCommand("dispatch_group_task", { groupId: gid, taskId: tid });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-board-move-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const tid = btn.dataset.boardMoveId;
+      const nextStatus = btn.dataset.boardMoveStatus as TaskStatus | undefined;
+      const activeGroup = state.activeGroupId
+        ? state.groupChats.find((g) => g.id === state.activeGroupId)
+        : undefined;
+      const t = activeGroup?.tasks?.find((x) => x.id === tid);
+      if (!activeGroup || !t || !nextStatus) return;
+      await callCommand("upsert_group_task", {
+        groupId: activeGroup.id,
+        id: t.id,
+        title: t.title,
+        description: t.description,
+        status: nextStatus,
+        priority: t.priority,
+        assignee: t.assignee,
+        dueAtMs: t.dueAtMs ?? null,
+        autoDispatch: Boolean(t.autoDispatch),
+      });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-board-edit-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const tid = btn.dataset.boardEditId;
+      const activeGroup = state.activeGroupId
+        ? state.groupChats.find((g) => g.id === state.activeGroupId)
+        : undefined;
+      const t = activeGroup?.tasks?.find((x) => x.id === tid);
+      if (activeGroup && t) {
+        await openGroupTasksModal(activeGroup, t);
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-board-delete-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const tid = btn.dataset.boardDeleteId;
+      const gid = state.activeGroupId;
+      if (!tid || !gid) return;
+      await callCommand("delete_group_task", { groupId: gid, taskId: tid });
+    });
   });
 
   const handleOpenScheduler = async () => {
@@ -6010,6 +6175,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.statusDraft = t.status;
       modal.priorityDraft = t.priority;
       modal.assigneeDraft = t.assignee ? `${t.assignee.providerId}|${t.assignee.uuid}` : "";
+      modal.dueDraft = toLocalDatetimeInput(t.dueAtMs);
+      modal.autoDispatchDraft = Boolean(t.autoDispatch);
       modal.error = undefined;
       render();
     });
@@ -6070,6 +6237,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.assigneeDraft = (ev.currentTarget as HTMLSelectElement).value;
   });
 
+  document.querySelector<HTMLInputElement>("#task-due-input")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "group-tasks") return;
+    modal.dueDraft = (ev.currentTarget as HTMLInputElement).value;
+  });
+
+  document.querySelector<HTMLInputElement>("#task-autodispatch-check")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "group-tasks") return;
+    modal.autoDispatchDraft = (ev.currentTarget as HTMLInputElement).checked;
+  });
+
   document.querySelector("#task-save-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "group-tasks" || modal.saving) return;
     const currentModal = modal;
@@ -6082,6 +6259,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const [providerId, uuid] = currentModal.assigneeDraft.split("|");
         if (providerId && uuid) assignee = { providerId, uuid };
       }
+      const dueAtMs = currentModal.dueDraft.trim()
+        ? new Date(currentModal.dueDraft).getTime()
+        : null;
       const saved = await callCommand("upsert_group_task", {
         groupId: currentModal.group.id,
         id: currentModal.editingId,
@@ -6090,11 +6270,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         status: currentModal.statusDraft,
         priority: currentModal.priorityDraft,
         assignee,
+        dueAtMs: dueAtMs && Number.isFinite(dueAtMs) ? dueAtMs : null,
+        autoDispatch: currentModal.autoDispatchDraft,
       });
       if (saved && modal === currentModal) {
         currentModal.editingId = null;
         currentModal.titleDraft = "";
         currentModal.descDraft = "";
+        currentModal.dueDraft = "";
+        currentModal.autoDispatchDraft = false;
       }
     } finally {
       currentModal.saving = false;

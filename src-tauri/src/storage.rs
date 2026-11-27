@@ -400,6 +400,10 @@ pub struct GroupTaskRecord {
   #[serde(default)]
   pub assignee: Option<AccountKey>,
   #[serde(default)]
+  pub due_at_ms: Option<u64>,
+  #[serde(default)]
+  pub auto_dispatch: bool,
+  #[serde(default)]
   pub created_at_ms: u64,
   #[serde(default)]
   pub updated_at_ms: u64,

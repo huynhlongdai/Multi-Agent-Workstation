@@ -120,6 +120,8 @@ export interface GroupTaskRecord {
   status: TaskStatus;
   priority: TaskPriority;
   assignee: AccountKey | null;
+  dueAtMs?: number | null;
+  autoDispatch?: boolean;
   createdAtMs: number;
   updatedAtMs: number;
 }

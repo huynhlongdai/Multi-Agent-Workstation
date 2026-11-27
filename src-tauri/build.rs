@@ -49,6 +49,17 @@ const APP_COMMANDS: &[&str] = &[
   "test_webdav_sync",
   "push_webdav_sync",
   "pull_webdav_sync",
+  "upsert_shared_resource",
+  "delete_shared_resource",
+  "update_group_resources",
+  "upsert_group_task",
+  "delete_group_task",
+  "dispatch_group_task",
+  "upsert_scheduled_job",
+  "delete_scheduled_job",
+  "run_scheduled_job_now",
+  "check_sandbox_runtime",
+  "test_cloud_sandbox_connection",
 ];
 
 fn main() {

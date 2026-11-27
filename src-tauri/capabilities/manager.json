@@ -56,6 +56,17 @@
     "allow-scan-sync-qr-code",
     "allow-test-webdav-sync",
     "allow-push-webdav-sync",
-    "allow-pull-webdav-sync"
+    "allow-pull-webdav-sync",
+    "allow-upsert-shared-resource",
+    "allow-delete-shared-resource",
+    "allow-update-group-resources",
+    "allow-upsert-group-task",
+    "allow-delete-group-task",
+    "allow-dispatch-group-task",
+    "allow-upsert-scheduled-job",
+    "allow-delete-scheduled-job",
+    "allow-run-scheduled-job-now",
+    "allow-check-sandbox-runtime",
+    "allow-test-cloud-sandbox-connection"
   ]
 }
