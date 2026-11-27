@@ -21,7 +21,11 @@ import type {
   ProviderInfo,
   ProxyTestResult,
   QuotaDetail,
+  ResourceKind,
+  SandboxMode,
+  SandboxRuntimeStatus,
   ScanQrResult,
+  SharedResourceRecord,
   SiteAdaptersSnapshot,
   SyncImportSummary,
   ThemeMode,
@@ -72,10 +76,11 @@ type ModalMode =
   | {
       kind: "group-knowledge";
       group: GroupChatRecord;
-      tab: "context" | "skills" | "roles" | "adapters";
+      tab: "context" | "skills" | "roles" | "resources" | "adapters";
       contextDraft: string;
       skillsDraft: GroupSharedSkill[];
       rolesDraft: GroupMemberRole[];
+      linkedResourceIdsDraft: string[];
       skillNameDraft: string;
       skillDescDraft: string;
       skillContentDraft: string;
@@ -97,6 +102,22 @@ type ModalMode =
       commandDraft: string;
       argsDraft: string;
       workdirDraft: string;
+      sandboxModeDraft: SandboxMode;
+      sandboxTargetDraft: string;
+      sandboxStatus?: SandboxRuntimeStatus | null;
+      error?: string;
+      saving?: boolean;
+    }
+  | {
+      kind: "vault";
+      editingId: string | null;
+      nameDraft: string;
+      kindDraft: ResourceKind;
+      usernameDraft: string;
+      valueDraft: string;
+      descDraft: string;
+      sensitiveDraft: boolean;
+      revealedIds: Record<string, boolean>;
       error?: string;
       saving?: boolean;
     }
@@ -1197,6 +1218,9 @@ async function callCommand(
         modal.kind === "group-knowledge") ||
       ((cmd === "upsert_external_agent" || cmd === "delete_external_agent") &&
         modal.kind === "external-agents") ||
+      ((cmd === "upsert_shared_resource" || cmd === "delete_shared_resource") &&
+        modal.kind === "vault") ||
+      (cmd === "update_group_resources" && modal.kind === "group-knowledge") ||
       (cmd === "update_app_settings" && modal.kind === "settings")
     ) {
       modal.error = String(err);
@@ -1919,6 +1943,39 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="modal-desc">Configure role assignments for members, and manage isolated group chat session URLs.</div>
         <div class="role-list">${roleRowsHtml || `<div class="group-picker-empty">No members yet</div>`}</div>
       `;
+    } else if (kModal.tab === "resources") {
+      const allResources = state.sharedResources ?? [];
+      const linkedSet = new Set(kModal.linkedResourceIdsDraft);
+      const resRowsHtml =
+        allResources.length === 0
+          ? `<div class="group-picker-empty">No resources or secrets in your Vault yet. Click "+ Open Resource Vault" below to add GitHub tokens, accounts, or links.</div>`
+          : allResources
+              .map((res) => {
+                const checked = linkedSet.has(res.id);
+                const preview = res.sensitive
+                  ? "•••••••• (Injected safely via CLI ENV)"
+                  : res.value.slice(0, 50);
+                return `
+                  <label class="skill-card" style="cursor:pointer;">
+                    <div class="skill-card-head">
+                      <div style="display:flex;align-items:center;gap:8px;">
+                        <input type="checkbox" class="group-res-checkbox" data-group-res-id="${escapeHtml(res.id)}" ${checked ? "checked" : ""} ${saving ? "disabled" : ""} />
+                        <span class="skill-name">${escapeHtml(res.name)}</span>
+                        <span class="shortcut-pill">${escapeHtml(res.kind.toUpperCase())}</span>
+                      </div>
+                    </div>
+                    <div class="skill-desc">${escapeHtml(res.description || preview)}</div>
+                  </label>
+                `;
+              })
+              .join("");
+      tabBody = `
+        <div class="modal-desc">Select Vault resources/secrets to share with this group. Local CLI &amp; Box VM agents receive linked secrets as Environment Variables automatically.</div>
+        <div class="skills-list">${resRowsHtml}</div>
+        <div class="skill-editor-actions">
+          <button id="open-vault-from-group-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>🔑 Open Resource Vault</button>
+        </div>
+      `;
     } else {
       const snap = kModal.adaptersSnap;
       const chipsHtml = (snap?.adapters ?? [])
@@ -1957,6 +2014,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <button class="knowledge-tab ${kModal.tab === "context" ? "active" : ""}" data-knowledge-tab="context" type="button" ${saving ? "disabled" : ""}>Shared Context</button>
             <button class="knowledge-tab ${kModal.tab === "skills" ? "active" : ""}" data-knowledge-tab="skills" type="button" ${saving ? "disabled" : ""}>Shared Skills (${enabledCount})</button>
             <button class="knowledge-tab ${kModal.tab === "roles" ? "active" : ""}" data-knowledge-tab="roles" type="button" ${saving ? "disabled" : ""}>Roles &amp; Sessions</button>
+            <button class="knowledge-tab ${kModal.tab === "resources" ? "active" : ""}" data-knowledge-tab="resources" type="button" ${saving ? "disabled" : ""}>Resources (${kModal.linkedResourceIdsDraft.length})</button>
             <button class="knowledge-tab ${kModal.tab === "adapters" ? "active" : ""}" data-knowledge-tab="adapters" type="button" ${saving ? "disabled" : ""}>Site Adapters${kModal.adaptersSnap?.hasOverrides ? " *" : ""}</button>
           </div>
           ${tabBody}
@@ -1982,10 +2040,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         ? `<div class="group-picker-empty">No API or Local CLI members configured. Click a preset or add manually below.</div>`
         : agents
             .map((ext) => {
+              const sandboxTag =
+                ext.kind === "local_cli" && ext.sandboxMode && ext.sandboxMode !== "none"
+                  ? ` · Box:${ext.sandboxMode.toUpperCase()}`
+                  : "";
               const desc =
                 ext.kind === "openai_api"
                   ? `${ext.model} · ${ext.baseUrl}`
-                  : `${ext.command} ${ext.args.join(" ")}`.trim();
+                  : `${ext.command} ${ext.args.join(" ")}${sandboxTag}`.trim();
               return `
                 <div class="ext-agent-card">
                   <div class="ext-agent-main">
@@ -2014,7 +2076,25 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         : `
           <input id="ext-agent-cmd-input" class="modal-input" maxlength="260" placeholder="CLI Command (e.g. claude, codex, gemini)" value="${escapeHtml(eModal.commandDraft)}" ${saving ? "disabled" : ""} />
           <input id="ext-agent-args-input" class="modal-input" maxlength="400" placeholder="Arguments, space-separated (e.g. -p or exec {prompt}; stdin if no {prompt})" value="${escapeHtml(eModal.argsDraft)}" ${saving ? "disabled" : ""} />
-          <input id="ext-agent-workdir-input" class="modal-input" maxlength="260" placeholder="Working Directory (optional, e.g. C:\Projects\app)" value="${escapeHtml(eModal.workdirDraft)}" ${saving ? "disabled" : ""} />
+          <input id="ext-agent-workdir-input" class="modal-input" maxlength="260" placeholder="Working Directory (optional, e.g. C:\\Projects\\app)" value="${escapeHtml(eModal.workdirDraft)}" ${saving ? "disabled" : ""} />
+          <div class="ext-form-head" style="margin-top:4px;">
+            <span class="modal-desc" style="margin:0;">Box VM / Sandbox Isolation</span>
+            <button id="ext-check-sandbox-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>Check Docker / WSL</button>
+          </div>
+          ${
+            eModal.sandboxStatus
+              ? `<div class="modal-hint">Docker: ${eModal.sandboxStatus.dockerAvailable ? "✅ " + escapeHtml(eModal.sandboxStatus.dockerInfo) : "❌ Not found"} · WSL2: ${eModal.sandboxStatus.wslAvailable ? "✅ " + escapeHtml(eModal.sandboxStatus.wslInfo) : "❌ Not found"}</div>`
+              : ""
+          }
+          <div class="sync-inline-row">
+            <select id="ext-agent-sandbox-select" class="modal-input" ${saving ? "disabled" : ""}>
+              <option value="none" ${eModal.sandboxModeDraft === "none" ? "selected" : ""}>Host Direct (No Sandbox)</option>
+              <option value="worktree" ${eModal.sandboxModeDraft === "worktree" ? "selected" : ""}>Isolated Worktree Folder</option>
+              <option value="docker" ${eModal.sandboxModeDraft === "docker" ? "selected" : ""}>Docker Container (docker exec)</option>
+              <option value="wsl" ${eModal.sandboxModeDraft === "wsl" ? "selected" : ""}>WSL2 Micro-VM (wsl.exe)</option>
+            </select>
+            <input id="ext-agent-sandbox-target-input" class="modal-input" maxlength="128" placeholder="${eModal.sandboxModeDraft === "docker" ? "Container Name (e.g. dev-box)" : eModal.sandboxModeDraft === "wsl" ? "WSL Distro (optional, e.g. Ubuntu)" : "Sandbox Target (for Docker/WSL)"}" value="${escapeHtml(eModal.sandboxTargetDraft)}" ${saving || eModal.sandboxModeDraft === "none" || eModal.sandboxModeDraft === "worktree" ? "disabled" : ""} />
+          </div>
         `;
 
     return `
@@ -2043,6 +2123,95 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             </div>
           </div>
           ${eModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(eModal.error)}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>Done</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "vault") {
+    const vModal = modal;
+    const saving = Boolean(vModal.saving);
+    const resources = state.sharedResources ?? [];
+    const listHtml =
+      resources.length === 0
+        ? `<div class="group-picker-empty">Your Resource &amp; Secret Vault is empty. Add GitHub tokens, test accounts, API keys, or links below to share across Agent Groups.</div>`
+        : resources
+            .map((res) => {
+              const revealed = Boolean(vModal.revealedIds[res.id]);
+              const displayVal =
+                res.sensitive && !revealed
+                  ? "••••••••••••"
+                  : res.value;
+              const metaLine = res.username
+                ? `${res.username} · ${displayVal}`
+                : displayVal;
+              return `
+                <div class="ext-agent-card">
+                  <div class="ext-agent-main">
+                    <div class="ext-agent-meta">
+                      <div class="ext-agent-name">
+                        <span>${escapeHtml(res.name)}</span>
+                        <span class="shortcut-pill">${escapeHtml(res.kind.toUpperCase())}</span>
+                      </div>
+                      <div class="ext-agent-sub">${escapeHtml(metaLine)}</div>
+                      ${res.description ? `<div class="modal-hint" style="margin:2px 0 0 0;">${escapeHtml(res.description)}</div>` : ""}
+                    </div>
+                  </div>
+                  <div class="skill-card-ops">
+                    ${res.sensitive ? `<button class="mini-btn" data-vault-reveal-id="${escapeHtml(res.id)}" type="button">${revealed ? "Hide" : "Show"}</button>` : ""}
+                    <button class="mini-btn" data-vault-copy-id="${escapeHtml(res.id)}" type="button">Copy</button>
+                    <button class="mini-btn" data-vault-edit-id="${escapeHtml(res.id)}" type="button" ${saving ? "disabled" : ""}>Edit</button>
+                    <button class="mini-btn danger-text" data-vault-delete-id="${escapeHtml(res.id)}" type="button" ${saving ? "disabled" : ""}>Delete</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("");
+
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card group-knowledge-modal-card">
+          <div class="modal-title">🔑 Resource &amp; Secret Vault</div>
+          <div class="modal-desc">Store GitHub tokens, accounts, connection links, and snippets securely (encrypted with AES-256-GCM on backup/sync). Share them directly in Agent Groups or inject as ENV vars into Box VM / CLI agents.</div>
+          <div class="ext-agent-list">${listHtml}</div>
+          <div class="skill-editor-box">
+            <div class="ext-form-head">
+              <span class="skill-editor-title">${vModal.editingId ? "Edit Resource" : "Add Resource / Secret"}</span>
+              <div class="ext-kind-switch">
+                <button class="mini-btn ${vModal.kindDraft === "secret" ? "primary-text" : ""}" data-vault-kind="secret" type="button" ${saving ? "disabled" : ""}>Secret/Token</button>
+                <button class="mini-btn ${vModal.kindDraft === "credential" ? "primary-text" : ""}" data-vault-kind="credential" type="button" ${saving ? "disabled" : ""}>Account</button>
+                <button class="mini-btn ${vModal.kindDraft === "link" ? "primary-text" : ""}" data-vault-kind="link" type="button" ${saving ? "disabled" : ""}>Link</button>
+                <button class="mini-btn ${vModal.kindDraft === "snippet" ? "primary-text" : ""}" data-vault-kind="snippet" type="button" ${saving ? "disabled" : ""}>Snippet</button>
+              </div>
+            </div>
+            <input id="vault-name-input" class="modal-input" maxlength="80" placeholder="Name (e.g. GITHUB_TOKEN, Staging DB, Figma Repo)" value="${escapeHtml(vModal.nameDraft)}" ${saving ? "disabled" : ""} />
+            ${
+              vModal.kindDraft === "credential"
+                ? `<input id="vault-user-input" class="modal-input" maxlength="160" placeholder="Username / Email" value="${escapeHtml(vModal.usernameDraft)}" ${saving ? "disabled" : ""} />`
+                : ""
+            }
+            <textarea id="vault-value-input" class="modal-textarea compact-cookie-textarea" rows="2" placeholder="${
+              vModal.kindDraft === "secret"
+                ? "Token / API Key / Password (e.g. ghp_...)"
+                : vModal.kindDraft === "credential"
+                  ? "Password / 2FA Backup"
+                  : vModal.kindDraft === "link"
+                    ? "https://github.com/..."
+                    : "Config / .env / CLI snippet..."
+            }" ${saving ? "disabled" : ""}>${escapeHtml(vModal.valueDraft)}</textarea>
+            <input id="vault-desc-input" class="modal-input" maxlength="200" placeholder="Description (optional, e.g. Used for pushing releases)" value="${escapeHtml(vModal.descDraft)}" ${saving ? "disabled" : ""} />
+            <label class="modal-check-row" style="margin-top:2px;">
+              <input id="vault-sensitive-check" type="checkbox" ${vModal.sensitiveDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+              <span>Mask value on screen &amp; treat as sensitive Secret</span>
+            </label>
+            <div class="skill-editor-actions">
+              ${vModal.editingId ? `<button id="vault-cancel-edit-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>Cancel Edit</button>` : ""}
+              <button id="vault-save-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>${saving ? "Saving..." : vModal.editingId ? "Update Resource" : "+ Add to Vault"}</button>
+            </div>
+          </div>
+          ${vModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(vModal.error)}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>Done</button>
           </div>
@@ -2434,7 +2603,7 @@ async function openEditGroupModal(group: GroupChatRecord): Promise<void> {
 
 async function openGroupKnowledgeModal(
   group: GroupChatRecord,
-  tab: "context" | "skills" | "roles" | "adapters" = "context"
+  tab: "context" | "skills" | "roles" | "resources" | "adapters" = "context"
 ): Promise<void> {
   await setModal({
     kind: "group-knowledge",
@@ -2446,6 +2615,7 @@ async function openGroupKnowledgeModal(
       member: { ...r.member },
       role: r.role,
     })),
+    linkedResourceIdsDraft: [...(group.linkedResourceIds ?? [])],
     skillNameDraft: "",
     skillDescDraft: "",
     skillContentDraft: "",
@@ -2468,6 +2638,23 @@ async function openExternalAgentsModal(editAgent?: ExternalAgentRecord): Promise
     commandDraft: editAgent?.command ?? "",
     argsDraft: editAgent ? editAgent.args.join(" ") : "",
     workdirDraft: editAgent?.workdir ?? "",
+    sandboxModeDraft: editAgent?.sandboxMode ?? "none",
+    sandboxTargetDraft: editAgent?.sandboxTarget ?? "",
+    sandboxStatus: null,
+  });
+}
+
+async function openVaultModal(editRes?: SharedResourceRecord): Promise<void> {
+  await setModal({
+    kind: "vault",
+    editingId: editRes?.id ?? null,
+    nameDraft: editRes?.name ?? "",
+    kindDraft: editRes?.kind ?? "secret",
+    usernameDraft: editRes?.username ?? "",
+    valueDraft: editRes?.value ?? "",
+    descDraft: editRes?.description ?? "",
+    sensitiveDraft: editRes ? editRes.sensitive : true,
+    revealedIds: {},
   });
 }
 
@@ -2740,7 +2927,8 @@ function renderGroupMiddleContent(state: ManagerSnapshot, provider: ProviderInfo
         ${state.groupChats.length > 0 ? `<span class="count-badge">${state.groupChats.length}</span>` : ""}
       </div>
       <div class="header-actions">
-        <button id="manage-external-agents-btn" class="icon-btn ext-header-btn" type="button" title="Manage OpenAI API & Local CLI members">API/CLI${extCount > 0 ? ` (${extCount})` : ""}</button>
+        <button id="open-vault-btn" class="icon-btn ext-header-btn" type="button" title="Resource &amp; Secret Vault">🔑 Vault${(state.sharedResources?.length ?? 0) > 0 ? ` (${state.sharedResources?.length})` : ""}</button>
+        <button id="manage-external-agents-btn" class="icon-btn ext-header-btn" type="button" title="Manage OpenAI API &amp; Local CLI / Box VM members">API/CLI${extCount > 0 ? ` (${extCount})` : ""}</button>
         <button id="create-group-btn" class="icon-btn primary" type="button">+ Create Group</button>
       </div>
     </div>
@@ -3145,6 +3333,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         <div id="group-target-hint" class="group-composer-hint">${escapeHtml(targetHint)}</div>
         <div class="group-input-wrap">
           <div id="group-mention-menu" class="group-mention-menu" hidden></div>
+          <div id="group-resource-menu" class="group-mention-menu" hidden></div>
           <div class="group-input-row">
             <textarea
               id="group-chat-input"
@@ -3153,6 +3342,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               maxlength="4000"
               placeholder="Type a message, type @ to mention members (Enter to send, Shift+Enter for new line)"
             >${escapeHtml(draftVal)}</textarea>
+            <button id="group-insert-resource-btn" class="btn" type="button" title="Insert Resource, Link, or Secret from Vault" style="padding:0 10px;">🔑</button>
             <button id="group-send-btn" class="btn primary group-send-btn" type="button" ${groupSending ? "disabled" : ""}>${groupSending ? "Sending..." : "Send"}</button>
           </div>
         </div>
@@ -3250,6 +3440,15 @@ function render(): void {
           </div>
           <div class="rail-footer">
             <button
+              id="open-vault-sidebar-btn"
+              class="rail-util-btn"
+              title="Resource &amp; Secret Vault"
+              type="button"
+            >
+              <span style="font-size:15px;line-height:1;">🔑</span>
+              <span class="rail-util-label">Vault</span>
+            </button>
+            <button
               id="sync-btn"
               class="rail-util-btn"
               title="Multi-Device Encrypted Sync"
@@ -3340,6 +3539,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   };
   document.querySelector("#create-group-btn")?.addEventListener("click", handleOpenCreateGroup);
   document.querySelector("#stage-create-group-btn")?.addEventListener("click", handleOpenCreateGroup);
+
+  const handleOpenVault = async () => {
+    await openVaultModal();
+  };
+  document.querySelector("#open-vault-btn")?.addEventListener("click", handleOpenVault);
+  document.querySelector("#open-vault-sidebar-btn")?.addEventListener("click", handleOpenVault);
+  document.querySelector("#open-vault-from-group-btn")?.addEventListener("click", handleOpenVault);
 
   const handleOpenExternalAgents = async () => {
     await openExternalAgentsModal();
@@ -5341,6 +5547,210 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelectorAll<HTMLInputElement>(".group-res-checkbox").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      if (modal.kind !== "group-knowledge" || modal.saving) return;
+      const rid = cb.dataset.groupResId;
+      if (!rid) return;
+      if (cb.checked) {
+        if (!modal.linkedResourceIdsDraft.includes(rid)) {
+          modal.linkedResourceIdsDraft.push(rid);
+        }
+      } else {
+        modal.linkedResourceIdsDraft = modal.linkedResourceIdsDraft.filter((x) => x !== rid);
+      }
+    });
+  });
+
+  document.querySelector("#group-insert-resource-btn")?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const menu = document.querySelector<HTMLElement>("#group-resource-menu");
+    if (!menu) return;
+    if (!menu.hidden) {
+      menu.hidden = true;
+      return;
+    }
+    const resources = state.sharedResources ?? [];
+    if (resources.length === 0) {
+      menu.innerHTML = `<div class="mention-item" data-res-open-vault="1">🔑 Vault is empty — Click to add resources</div>`;
+    } else {
+      menu.innerHTML = resources
+        .map(
+          (r) =>
+            `<button class="mention-item" data-insert-res-id="${escapeHtml(r.id)}" type="button"><b>${escapeHtml(r.name)}</b> <span style="opacity:0.7;">(${escapeHtml(r.kind)})</span></button>`
+        )
+        .join("");
+    }
+    menu.hidden = false;
+    menu.querySelector("[data-res-open-vault]")?.addEventListener("click", async () => {
+      menu.hidden = true;
+      await openVaultModal();
+    });
+    menu.querySelectorAll<HTMLElement>("[data-insert-res-id]").forEach((item) => {
+      item.addEventListener("click", () => {
+        const rid = item.dataset.insertResId;
+        const res = resources.find((r) => r.id === rid);
+        menu.hidden = true;
+        if (!res) return;
+        const inputEl = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
+        if (!inputEl) return;
+        const snippet =
+          res.kind === "credential"
+            ? `${res.name}: ${res.username} / ${res.value}`
+            : `${res.name}: ${res.value}`;
+        const cur = inputEl.value;
+        const sep = cur && !cur.endsWith("\n") && !cur.endsWith(" ") ? "\n" : "";
+        inputEl.value = `${cur}${sep}${snippet}`;
+        inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+        inputEl.focus();
+      });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-vault-kind]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "vault" || modal.saving) return;
+      const k = btn.dataset.vaultKind as ResourceKind | undefined;
+      if (!k) return;
+      modal.kindDraft = k;
+      if (k === "link" || k === "snippet") modal.sensitiveDraft = false;
+      else modal.sensitiveDraft = true;
+      modal.error = undefined;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-vault-reveal-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "vault") return;
+      const rid = btn.dataset.vaultRevealId;
+      if (!rid) return;
+      modal.revealedIds[rid] = !modal.revealedIds[rid];
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-vault-copy-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "vault") return;
+      const rid = btn.dataset.vaultCopyId;
+      const res = (state.sharedResources ?? []).find((r) => r.id === rid);
+      if (!res) return;
+      const text = res.username ? `${res.username}\n${res.value}` : res.value;
+      await navigator.clipboard.writeText(text);
+      btn.textContent = "Copied!";
+      setTimeout(() => {
+        btn.textContent = "Copy";
+      }, 1500);
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-vault-edit-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "vault" || modal.saving) return;
+      const rid = btn.dataset.vaultEditId;
+      const res = (state.sharedResources ?? []).find((r) => r.id === rid);
+      if (!res) return;
+      modal.editingId = res.id;
+      modal.nameDraft = res.name;
+      modal.kindDraft = res.kind;
+      modal.usernameDraft = res.username;
+      modal.valueDraft = res.value;
+      modal.descDraft = res.description;
+      modal.sensitiveDraft = res.sensitive;
+      modal.error = undefined;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-vault-delete-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "vault" || modal.saving) return;
+      const rid = btn.dataset.vaultDeleteId;
+      if (!rid) return;
+      const currentModal = modal;
+      currentModal.saving = true;
+      currentModal.error = undefined;
+      render();
+      try {
+        await callCommand("delete_shared_resource", { id: rid });
+        if (modal === currentModal && currentModal.editingId === rid) {
+          currentModal.editingId = null;
+          currentModal.nameDraft = "";
+          currentModal.usernameDraft = "";
+          currentModal.valueDraft = "";
+          currentModal.descDraft = "";
+        }
+      } finally {
+        currentModal.saving = false;
+        render();
+      }
+    });
+  });
+
+  document.querySelector("#vault-cancel-edit-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "vault" || modal.saving) return;
+    modal.editingId = null;
+    modal.nameDraft = "";
+    modal.usernameDraft = "";
+    modal.valueDraft = "";
+    modal.descDraft = "";
+    modal.error = undefined;
+    render();
+  });
+
+  document
+    .querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+      "#vault-name-input, #vault-user-input, #vault-value-input, #vault-desc-input"
+    )
+    .forEach((el) => {
+      el.addEventListener("input", () => {
+        if (modal.kind !== "vault") return;
+        if (el.id === "vault-name-input") modal.nameDraft = el.value;
+        else if (el.id === "vault-user-input") modal.usernameDraft = el.value;
+        else if (el.id === "vault-value-input") modal.valueDraft = el.value;
+        else if (el.id === "vault-desc-input") modal.descDraft = el.value;
+        if (modal.error) {
+          modal.error = undefined;
+          document.querySelector("#modal-error-box")?.remove();
+        }
+      });
+    });
+
+  document.querySelector<HTMLInputElement>("#vault-sensitive-check")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "vault") return;
+    modal.sensitiveDraft = (ev.currentTarget as HTMLInputElement).checked;
+  });
+
+  document.querySelector("#vault-save-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "vault" || modal.saving) return;
+    const currentModal = modal;
+    currentModal.saving = true;
+    currentModal.error = undefined;
+    render();
+    try {
+      const saved = await callCommand("upsert_shared_resource", {
+        id: currentModal.editingId,
+        name: currentModal.nameDraft.trim(),
+        kind: currentModal.kindDraft,
+        value: currentModal.valueDraft,
+        username: currentModal.usernameDraft.trim(),
+        description: currentModal.descDraft.trim(),
+        sensitive: currentModal.sensitiveDraft,
+      });
+      if (saved && modal === currentModal) {
+        currentModal.editingId = null;
+        currentModal.nameDraft = "";
+        currentModal.usernameDraft = "";
+        currentModal.valueDraft = "";
+        currentModal.descDraft = "";
+      }
+    } finally {
+      currentModal.saving = false;
+      render();
+    }
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-ext-preset-idx]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "external-agents" || modal.saving) return;
@@ -5373,6 +5783,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.commandDraft = ext.command;
       modal.argsDraft = ext.args.join(" ");
       modal.workdirDraft = ext.workdir ?? "";
+      modal.sandboxModeDraft = ext.sandboxMode ?? "none";
+      modal.sandboxTargetDraft = ext.sandboxTarget ?? "";
       modal.error = undefined;
       render();
     });
@@ -5420,9 +5832,32 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     render();
   });
 
+  document.querySelector("#ext-check-sandbox-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "external-agents" || modal.saving) return;
+    const currentModal = modal;
+    try {
+      const status = await invoke<SandboxRuntimeStatus>("check_sandbox_runtime");
+      if (modal === currentModal) {
+        currentModal.sandboxStatus = status;
+        render();
+      }
+    } catch (err) {
+      if (modal === currentModal) {
+        currentModal.error = String(err);
+        render();
+      }
+    }
+  });
+
+  document.querySelector<HTMLSelectElement>("#ext-agent-sandbox-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "external-agents") return;
+    modal.sandboxModeDraft = (ev.currentTarget as HTMLSelectElement).value as SandboxMode;
+    render();
+  });
+
   document
     .querySelectorAll<HTMLInputElement>(
-      "#ext-agent-name-input, #ext-agent-url-input, #ext-agent-key-input, #ext-agent-model-input, #ext-agent-cmd-input, #ext-agent-args-input, #ext-agent-workdir-input"
+      "#ext-agent-name-input, #ext-agent-url-input, #ext-agent-key-input, #ext-agent-model-input, #ext-agent-cmd-input, #ext-agent-args-input, #ext-agent-workdir-input, #ext-agent-sandbox-target-input"
     )
     .forEach((input) => {
       input.addEventListener("input", () => {
@@ -5434,6 +5869,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         else if (input.id === "ext-agent-cmd-input") modal.commandDraft = input.value;
         else if (input.id === "ext-agent-args-input") modal.argsDraft = input.value;
         else if (input.id === "ext-agent-workdir-input") modal.workdirDraft = input.value;
+        else if (input.id === "ext-agent-sandbox-target-input") modal.sandboxTargetDraft = input.value;
         if (modal.error) {
           modal.error = undefined;
           document.querySelector("#modal-error-box")?.remove();
@@ -5461,6 +5897,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         command: currentModal.commandDraft.trim(),
         args,
         workdir: currentModal.workdirDraft.trim() || null,
+        sandboxMode: currentModal.formKind === "local_cli" ? currentModal.sandboxModeDraft : "none",
+        sandboxTarget: currentModal.formKind === "local_cli" ? (currentModal.sandboxTargetDraft.trim() || null) : null,
       });
       if (saved && modal === currentModal) {
         currentModal.editingId = null;
@@ -5471,6 +5909,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         currentModal.commandDraft = "";
         currentModal.argsDraft = "";
         currentModal.workdirDraft = "";
+        currentModal.sandboxModeDraft = "none";
+        currentModal.sandboxTargetDraft = "";
       }
     } finally {
       currentModal.saving = false;
@@ -5554,6 +5994,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         modal.kind === "group" ||
         modal.kind === "group-knowledge" ||
         modal.kind === "external-agents" ||
+        modal.kind === "vault" ||
         modal.kind === "settings") &&
       modal.saving
     ) {
@@ -5705,6 +6146,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             .map((r) => ({ member: r.member, role: r.role.trim() }))
             .filter((r) => r.role.length > 0),
         });
+        if (saved) {
+          await callCommand("update_group_resources", {
+            groupId: currentModal.group.id,
+            linkedResourceIds: currentModal.linkedResourceIdsDraft,
+          });
+        }
       } finally {
         currentModal.saving = false;
         if (modal === currentModal && !saved) {
@@ -5835,6 +6282,7 @@ async function bootstrap(): Promise<void> {
         !(modal.kind === "group" && modal.saving) &&
         !(modal.kind === "group-knowledge" && modal.saving) &&
         !(modal.kind === "external-agents" && modal.saving) &&
+        !(modal.kind === "vault" && modal.saving) &&
         !(modal.kind === "settings" && modal.saving) &&
         !(
           modal.kind === "sync" &&

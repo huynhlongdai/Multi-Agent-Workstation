@@ -15,6 +15,7 @@ use session_manager::{
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
   AccountKey, ExternalAgentKind, GroupMemberRole, GroupSharedSkill, GroupWorkflowMode,
+  ResourceKind, SandboxMode,
 };
 use sync_bundle::{
   ExportSyncBundleResponse, LanSyncShareInfo, WebDavPushResult, WebDavTestResult,
@@ -591,13 +592,97 @@ async fn upsert_external_agent(
   command: String,
   args: Vec<String>,
   workdir: Option<String>,
+  sandbox_mode: Option<SandboxMode>,
+  sandbox_target: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以管理 API / CLI 成员".to_string());
   }
   mgr
-    .upsert_external_agent(id, kind, name, base_url, api_key, model, command, args, workdir)
+    .upsert_external_agent(
+      id,
+      kind,
+      name,
+      base_url,
+      api_key,
+      model,
+      command,
+      args,
+      workdir,
+      sandbox_mode,
+      sandbox_target,
+    )
     .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn upsert_shared_resource(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: Option<String>,
+  name: String,
+  kind: ResourceKind,
+  value: String,
+  username: String,
+  description: String,
+  sensitive: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("Only manager window can edit shared resources".to_string());
+  }
+  mgr
+    .upsert_shared_resource(id, name, kind, value, username, description, sensitive)
+    .await
+}
+
+#[tauri::command]
+async fn delete_shared_resource(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("Only manager window can delete shared resources".to_string());
+  }
+  mgr.delete_shared_resource(id).await
+}
+
+#[tauri::command]
+async fn update_group_resources(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  linked_resource_ids: Vec<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("Only manager window can update group resources".to_string());
+  }
+  mgr
+    .update_group_resources(group_id, linked_resource_ids)
+    .await
+}
+
+#[tauri::command]
+async fn check_sandbox_runtime(
+  webview: tauri::Webview,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("Only manager window can check sandbox runtime".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    Ok(group_transport::check_sandbox_runtime().await)
+  }
+  #[cfg(not(desktop))]
+  {
+    Ok(serde_json::json!({
+      "dockerAvailable": false,
+      "dockerInfo": "Desktop only",
+      "wslAvailable": false,
+      "wslInfo": "Desktop only"
+    }))
+  }
 }
 
 #[tauri::command]
@@ -619,12 +704,13 @@ async fn update_group_workflow(
   group_id: String,
   workflow_mode: GroupWorkflowMode,
   max_relay_hops: u8,
+  review_max_retries: Option<u8>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改协作模式".to_string());
   }
   mgr
-    .update_group_workflow(group_id, workflow_mode, max_relay_hops)
+    .update_group_workflow(group_id, workflow_mode, max_relay_hops, review_max_retries)
     .await
 }
 
@@ -859,6 +945,10 @@ pub fn run() {
       append_group_shared_context,
       upsert_external_agent,
       delete_external_agent,
+      upsert_shared_resource,
+      delete_shared_resource,
+      update_group_resources,
+      check_sandbox_runtime,
       update_group_workflow,
       reset_group_thread_binding,
       get_site_adapters,

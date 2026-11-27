@@ -19,7 +19,7 @@ use crate::storage::{
   detect_conflicts, load_or_migrate_store, normalize_uuid, now_ms, save_store_atomic, AccountKey,
   AccountRecord, AccountsStoreFile, AppSettings, AuthState, ConflictItem, ExternalAgentKind,
   ExternalAgentRecord, GroupChatRecord, GroupMemberRole, GroupReplyStatus, GroupSharedSkill,
-  GroupWorkflowMode, QuotaDetail,
+  GroupWorkflowMode, QuotaDetail, ResourceKind, SandboxMode, SharedResourceRecord,
 };
 use serde::Serialize;
 #[cfg(desktop)]
@@ -3803,6 +3803,7 @@ pub struct ManagerSnapshot {
   pub group_chats: Vec<GroupChatRecord>,
   pub active_group_id: Option<String>,
   pub external_agents: Vec<ExternalAgentRecord>,
+  pub shared_resources: Vec<SharedResourceRecord>,
   pub account_errors: Vec<AccountPageError>,
   pub official_relay_url: Option<String>,
 }
@@ -4220,6 +4221,7 @@ impl SessionManager {
       group_chats: locked.store.group_chats.clone(),
       active_group_id: locked.active_group_id.clone(),
       external_agents: locked.store.external_agents.clone(),
+      shared_resources: locked.store.shared_resources.clone(),
       account_errors,
       official_relay_url: crate::sync_bundle::official_relay_url(),
     }
@@ -10518,6 +10520,8 @@ impl SessionManager {
         workflow_mode: GroupWorkflowMode::Parallel,
         max_relay_hops: 2,
         thread_bindings: Vec::new(),
+        linked_resource_ids: Vec::new(),
+        review_max_retries: 0,
       };
       let new_id = record.id.clone();
       locked.store.group_chats.push(record);
@@ -10790,6 +10794,8 @@ impl SessionManager {
     command: String,
     args: Vec<String>,
     workdir: Option<String>,
+    sandbox_mode: Option<SandboxMode>,
+    sandbox_target: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let mut locked = self.inner.lock().await;
     let existing_pos = id
@@ -10808,6 +10814,8 @@ impl SessionManager {
       &command,
       args,
       workdir.as_deref(),
+      sandbox_mode.unwrap_or_default(),
+      sandbox_target.as_deref(),
       created_at,
     )?;
 
@@ -10846,6 +10854,125 @@ impl SessionManager {
       return Err(err);
     }
 
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub async fn upsert_shared_resource(
+    &self,
+    id: Option<String>,
+    name: String,
+    kind: ResourceKind,
+    value: String,
+    username: String,
+    description: String,
+    sensitive: bool,
+  ) -> Result<ManagerSnapshot, String> {
+    let clean_name: String = name.trim().chars().take(80).collect();
+    if clean_name.is_empty() {
+      return Err("Resource name cannot be empty".to_string());
+    }
+    let clean_value = value.trim().to_string();
+    if clean_value.is_empty() && username.trim().is_empty() {
+      return Err("Resource value or username cannot be empty".to_string());
+    }
+    let now = now_ms();
+    let mut locked = self.inner.lock().await;
+    let existing_pos = id
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .and_then(|target_id| locked.store.shared_resources.iter().position(|r| r.id == target_id));
+
+    let prev = locked.store.shared_resources.clone();
+    if let Some(pos) = existing_pos {
+      let created_at_ms = locked.store.shared_resources[pos].created_at_ms;
+      let existing_id = locked.store.shared_resources[pos].id.clone();
+      locked.store.shared_resources[pos] = SharedResourceRecord {
+        id: existing_id,
+        name: clean_name,
+        kind,
+        value: clean_value,
+        username: username.trim().to_string(),
+        description: description.trim().to_string(),
+        sensitive,
+        created_at_ms,
+        updated_at_ms: now,
+      };
+    } else {
+      locked.store.shared_resources.push(SharedResourceRecord {
+        id: Uuid::new_v4().hyphenated().to_string(),
+        name: clean_name,
+        kind,
+        value: clean_value,
+        username: username.trim().to_string(),
+        description: description.trim().to_string(),
+        sensitive,
+        created_at_ms: now,
+        updated_at_ms: now,
+      });
+    }
+
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      locked.store.shared_resources = prev;
+      return Err(err);
+    }
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  pub async fn delete_shared_resource(&self, id: String) -> Result<ManagerSnapshot, String> {
+    let target_id = id.trim().to_string();
+    let mut locked = self.inner.lock().await;
+    let pos = locked
+      .store
+      .shared_resources
+      .iter()
+      .position(|r| r.id == target_id)
+      .ok_or_else(|| "Resource not found".to_string())?;
+    let prev_res = locked.store.shared_resources.clone();
+    let prev_groups = locked.store.group_chats.clone();
+    locked.store.shared_resources.remove(pos);
+    for group in &mut locked.store.group_chats {
+      group.linked_resource_ids.retain(|rid| rid != &target_id);
+    }
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      locked.store.shared_resources = prev_res;
+      locked.store.group_chats = prev_groups;
+      return Err(err);
+    }
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  pub async fn update_group_resources(
+    &self,
+    group_id: String,
+    linked_resource_ids: Vec<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let mut locked = self.inner.lock().await;
+    let valid_ids: HashSet<String> = locked
+      .store
+      .shared_resources
+      .iter()
+      .map(|r| r.id.clone())
+      .collect();
+    let idx = locked
+      .store
+      .group_chats
+      .iter()
+      .position(|g| g.id == group_id)
+      .ok_or_else(|| "Group chat not found".to_string())?;
+    let prev = locked.store.group_chats[idx].linked_resource_ids.clone();
+    let mut seen = HashSet::new();
+    let cleaned: Vec<String> = linked_resource_ids
+      .into_iter()
+      .map(|s| s.trim().to_string())
+      .filter(|s| valid_ids.contains(s) && seen.insert(s.clone()))
+      .collect();
+    locked.store.group_chats[idx].linked_resource_ids = cleaned;
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      locked.store.group_chats[idx].linked_resource_ids = prev;
+      return Err(err);
+    }
     Ok(Self::snapshot_from_locked(&locked))
   }
 
@@ -10888,6 +11015,7 @@ impl SessionManager {
     group_id: String,
     workflow_mode: GroupWorkflowMode,
     max_relay_hops: u8,
+    review_max_retries: Option<u8>,
   ) -> Result<ManagerSnapshot, String> {
     let clamped_hops = max_relay_hops.clamp(1, 3);
     let mut locked = self.inner.lock().await;
@@ -10899,12 +11027,17 @@ impl SessionManager {
       .ok_or_else(|| "未找到对应的群聊".to_string())?;
     let prev_mode = locked.store.group_chats[idx].workflow_mode;
     let prev_hops = locked.store.group_chats[idx].max_relay_hops;
+    let prev_retries = locked.store.group_chats[idx].review_max_retries;
     locked.store.group_chats[idx].workflow_mode = workflow_mode;
     locked.store.group_chats[idx].max_relay_hops = clamped_hops;
+    if let Some(retries) = review_max_retries {
+      locked.store.group_chats[idx].review_max_retries = retries.min(3);
+    }
 
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       locked.store.group_chats[idx].workflow_mode = prev_mode;
       locked.store.group_chats[idx].max_relay_hops = prev_hops;
+      locked.store.group_chats[idx].review_max_retries = prev_retries;
       return Err(err);
     }
 
@@ -12944,6 +13077,31 @@ impl SessionManager {
       }
     });
 
+    let cli_env: Vec<(String, String)> = if matches!(agent.kind, ExternalAgentKind::LocalCli) {
+      let locked = self.inner.lock().await;
+      let mut envs = Vec::new();
+      if let Some(grp) = locked.store.group_chats.iter().find(|g| g.id == group_id) {
+        for rid in &grp.linked_resource_ids {
+          if let Some(res) = locked.store.shared_resources.iter().find(|r| &r.id == rid) {
+            let clean_key: String = res
+              .name
+              .trim()
+              .chars()
+              .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+              .collect();
+            let clean_key = clean_key.trim_matches('_').to_string();
+            if !clean_key.is_empty() && !res.value.is_empty() {
+              envs.push((clean_key.clone(), res.value.clone()));
+              envs.push((format!("MAAM_{clean_key}"), res.value.clone()));
+            }
+          }
+        }
+      }
+      envs
+    } else {
+      Vec::new()
+    };
+
     let result = match agent.kind {
       ExternalAgentKind::OpenaiApi => {
         group_transport::execute_openai_api_turn(agent, &system_section, &user_section, |partial| {
@@ -12952,7 +13110,7 @@ impl SessionManager {
         .await
       }
       ExternalAgentKind::LocalCli => {
-        group_transport::execute_local_cli_turn(agent, &full_prompt, |partial| {
+        group_transport::execute_local_cli_turn(agent, &full_prompt, &cli_env, |partial| {
           let _ = prog_tx.send(partial);
         })
         .await
@@ -14055,6 +14213,7 @@ mod tests {
       pending_cleanup: Vec::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
+      shared_resources: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -14145,6 +14304,7 @@ mod tests {
       pending_cleanup: Vec::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
+      shared_resources: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -14276,6 +14436,8 @@ mod tests {
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
       thread_bindings: Vec::new(),
+      linked_resource_ids: Vec::new(),
+      review_max_retries: 0,
       messages: vec![
         GroupChatMessage {
           id: "msg-old-removed".to_string(),
@@ -14343,6 +14505,7 @@ mod tests {
       pending_cleanup: Vec::new(),
       group_chats: vec![group],
       external_agents: Vec::new(),
+      shared_resources: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -14492,6 +14655,8 @@ mod tests {
         String::new(),
         vec![],
         None,
+        None,
+        None,
       )
       .await
       .expect("create api agent");
@@ -14508,6 +14673,8 @@ mod tests {
         String::new(),
         "claude".to_string(),
         vec!["-p".to_string()],
+        None,
+        None,
         None,
       )
       .await
@@ -14563,6 +14730,8 @@ mod tests {
           thread_url: "https://muse.ai/c/bound-1".to_string(),
           updated_at_ms: 1,
         }],
+        linked_resource_ids: Vec::new(),
+        review_max_retries: 0,
       });
     }
 
@@ -14575,7 +14744,7 @@ mod tests {
     assert!(full.contains("ClaudeCLI"));
 
     let wf_snap = mgr
-      .update_group_workflow("g-hybrid-1".to_string(), GroupWorkflowMode::Review, 3)
+      .update_group_workflow("g-hybrid-1".to_string(), GroupWorkflowMode::Review, 3, None)
       .await
       .unwrap();
     assert_eq!(wf_snap.group_chats[0].workflow_mode, GroupWorkflowMode::Review);
@@ -14719,6 +14888,8 @@ mod tests {
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
       thread_bindings: Vec::new(),
+      linked_resource_ids: Vec::new(),
+      review_max_retries: 0,
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -14844,6 +15015,8 @@ mod tests {
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
       thread_bindings: Vec::new(),
+      linked_resource_ids: Vec::new(),
+      review_max_retries: 0,
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -14971,8 +15144,11 @@ mod tests {
         workflow_mode: GroupWorkflowMode::Parallel,
         max_relay_hops: 2,
         thread_bindings: vec![],
+        linked_resource_ids: Vec::new(),
+        review_max_retries: 0,
       }],
       external_agents: Vec::new(),
+      shared_resources: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();
@@ -15108,6 +15284,7 @@ mod tests {
       pending_cleanup: Vec::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
+      shared_resources: Vec::new(),
       settings: AppSettings::default(),
     };
     save_store_atomic(&store_path, &initial).unwrap();

@@ -217,6 +217,47 @@ pub struct GroupThreadBinding {
   pub updated_at_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceKind {
+  #[default]
+  Secret,
+  Credential,
+  Link,
+  Snippet,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedResourceRecord {
+  pub id: String,
+  pub name: String,
+  #[serde(default)]
+  pub kind: ResourceKind,
+  #[serde(default)]
+  pub value: String,
+  #[serde(default)]
+  pub username: String,
+  #[serde(default)]
+  pub description: String,
+  #[serde(default)]
+  pub sensitive: bool,
+  #[serde(default)]
+  pub created_at_ms: u64,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxMode {
+  #[default]
+  None,
+  Worktree,
+  Docker,
+  Wsl,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExternalAgentKind {
@@ -242,6 +283,10 @@ pub struct ExternalAgentRecord {
   pub args: Vec<String>,
   #[serde(default)]
   pub workdir: Option<String>,
+  #[serde(default)]
+  pub sandbox_mode: SandboxMode,
+  #[serde(default)]
+  pub sandbox_target: Option<String>,
   #[serde(default)]
   pub created_at_ms: u64,
 }
@@ -308,6 +353,10 @@ pub struct GroupChatRecord {
   pub max_relay_hops: u8,
   #[serde(default)]
   pub thread_bindings: Vec<GroupThreadBinding>,
+  #[serde(default)]
+  pub linked_resource_ids: Vec<String>,
+  #[serde(default)]
+  pub review_max_retries: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,6 +371,8 @@ pub struct AccountsStoreFile {
   #[serde(default)]
   pub external_agents: Vec<ExternalAgentRecord>,
   #[serde(default)]
+  pub shared_resources: Vec<SharedResourceRecord>,
+  #[serde(default)]
   pub settings: AppSettings,
 }
 
@@ -334,6 +385,7 @@ impl Default for AccountsStoreFile {
       pending_cleanup: Vec::new(),
       group_chats: Vec::new(),
       external_agents: Vec::new(),
+      shared_resources: Vec::new(),
       settings: AppSettings::default(),
     }
   }
@@ -731,6 +783,24 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| ext_obj.get("created_at_ms"))
         .and_then(|v| v.as_u64())
         .unwrap_or_else(now_ms);
+      let sandbox_mode = match ext_obj
+        .get("sandboxMode")
+        .or_else(|| ext_obj.get("sandbox_mode"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+      {
+        Some("worktree") => SandboxMode::Worktree,
+        Some("docker") => SandboxMode::Docker,
+        Some("wsl") => SandboxMode::Wsl,
+        _ => SandboxMode::None,
+      };
+      let sandbox_target = ext_obj
+        .get("sandboxTarget")
+        .or_else(|| ext_obj.get("sandbox_target"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
       external_agents.push(ExternalAgentRecord {
         id: ext_id,
         kind,
@@ -741,6 +811,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         command,
         args,
         workdir,
+        sandbox_mode,
+        sandbox_target,
         created_at_ms: ext_created,
       });
     }
@@ -1095,6 +1167,25 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         }
       }
 
+      let linked_resource_ids = item_obj
+        .get("linkedResourceIds")
+        .or_else(|| item_obj.get("linked_resource_ids"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+          arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+      let review_max_retries = item_obj
+        .get("reviewMaxRetries")
+        .or_else(|| item_obj.get("review_max_retries"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n.min(3) as u8)
+        .unwrap_or(0);
+
       group_chats.push(GroupChatRecord {
         id,
         name,
@@ -1107,7 +1198,24 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         workflow_mode,
         max_relay_hops,
         thread_bindings,
+        linked_resource_ids,
+        review_max_retries,
       });
+    }
+  }
+
+  let mut shared_resources = Vec::new();
+  if let Some(res_arr) = obj
+    .get("sharedResources")
+    .or_else(|| obj.get("shared_resources"))
+    .and_then(|v| v.as_array())
+  {
+    for res_val in res_arr {
+      if let Ok(rec) = serde_json::from_value::<SharedResourceRecord>(res_val.clone()) {
+        if !rec.id.trim().is_empty() && !rec.name.trim().is_empty() {
+          shared_resources.push(rec);
+        }
+      }
     }
   }
 
@@ -1119,6 +1227,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       pending_cleanup,
       group_chats,
       external_agents,
+      shared_resources,
       settings,
     },
     dirty,

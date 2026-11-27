@@ -1,4 +1,6 @@
-use crate::storage::{now_ms, normalize_uuid, AccountKey, ExternalAgentKind, ExternalAgentRecord};
+use crate::storage::{
+  now_ms, normalize_uuid, AccountKey, ExternalAgentKind, ExternalAgentRecord, SandboxMode,
+};
 use url::Url;
 use uuid::Uuid;
 
@@ -30,6 +32,8 @@ pub fn normalize_external_agent_input(
   command: &str,
   args: Vec<String>,
   workdir: Option<&str>,
+  sandbox_mode: SandboxMode,
+  sandbox_target: Option<&str>,
   created_at_ms: Option<u64>,
 ) -> Result<ExternalAgentRecord, String> {
   let clean_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -76,6 +80,8 @@ pub fn normalize_external_agent_input(
         command: String::new(),
         args: Vec::new(),
         workdir: None,
+        sandbox_mode: SandboxMode::None,
+        sandbox_target: None,
         created_at_ms: created_at_ms.unwrap_or_else(now_ms),
       })
     }
@@ -100,6 +106,10 @@ pub fn normalize_external_agent_input(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(260).collect());
+      let clean_target = sandbox_target
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(128).collect());
       Ok(ExternalAgentRecord {
         id: clean_id,
         kind,
@@ -110,6 +120,8 @@ pub fn normalize_external_agent_input(
         command: clean_cmd.to_string(),
         args: clean_args,
         workdir: clean_workdir,
+        sandbox_mode,
+        sandbox_target: clean_target,
         created_at_ms: created_at_ms.unwrap_or_else(now_ms),
       })
     }
@@ -373,20 +385,89 @@ enum CliStreamEvent {
 }
 
 #[cfg(desktop)]
+pub async fn check_sandbox_runtime() -> Value {
+  let check = |bin: &str, arg: &str| -> (bool, String) {
+    let mut cmd = Command::new(bin);
+    cmd.arg(arg);
+    #[cfg(windows)]
+    {
+      use std::os::windows::process::CommandExt;
+      cmd.creation_flags(0x08000000);
+    }
+    match cmd.output() {
+      Ok(out) if out.status.success() => {
+        let s = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("Available").trim().to_string();
+        (true, if s.is_empty() { "Available".to_string() } else { s })
+      }
+      _ => (false, "Not found".to_string()),
+    }
+  };
+  let (docker_ok, docker_ver) = check("docker", "--version");
+  let (wsl_ok, wsl_ver) = check("wsl", "--version");
+  serde_json::json!({
+    "dockerAvailable": docker_ok,
+    "dockerInfo": docker_ver,
+    "wslAvailable": wsl_ok,
+    "wslInfo": wsl_ver
+  })
+}
+
+#[cfg(desktop)]
 pub async fn execute_local_cli_turn<F>(
   agent: &ExternalAgentRecord,
   full_prompt: &str,
+  extra_env: &[(String, String)],
   mut on_progress: F,
 ) -> Result<String, String>
 where
   F: FnMut(String),
 {
   let (final_args, stdin_payload) = build_cli_args_and_stdin(&agent.args, full_prompt);
-  let mut cmd = Command::new(&agent.command);
-  cmd.args(&final_args);
-  if let Some(dir) = agent.workdir.as_deref().filter(|d| !d.trim().is_empty()) {
-    cmd.current_dir(dir);
-  }
+  let mut cmd = match agent.sandbox_mode {
+    SandboxMode::Docker => {
+      let target = agent
+        .sandbox_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Docker Sandbox requires a Container Name or Image in sandboxTarget".to_string())?;
+      let mut c = Command::new("docker");
+      c.arg("exec").arg("-i");
+      for (k, v) in extra_env {
+        c.arg("-e").arg(format!("{k}={v}"));
+      }
+      if let Some(dir) = agent.workdir.as_deref().filter(|d| !d.trim().is_empty()) {
+        c.arg("-w").arg(dir);
+      }
+      c.arg(target).arg(&agent.command).args(&final_args);
+      c
+    }
+    SandboxMode::Wsl => {
+      let mut c = Command::new("wsl.exe");
+      if let Some(distro) = agent.sandbox_target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        c.arg("-d").arg(distro);
+      }
+      if let Some(dir) = agent.workdir.as_deref().filter(|d| !d.trim().is_empty()) {
+        c.arg("--cd").arg(dir);
+      }
+      c.arg("--").arg(&agent.command).args(&final_args);
+      for (k, v) in extra_env {
+        c.env(k, v);
+      }
+      c
+    }
+    SandboxMode::None | SandboxMode::Worktree => {
+      let mut c = Command::new(&agent.command);
+      c.args(&final_args);
+      if let Some(dir) = agent.workdir.as_deref().filter(|d| !d.trim().is_empty()) {
+        c.current_dir(dir);
+      }
+      for (k, v) in extra_env {
+        c.env(k, v);
+      }
+      c
+    }
+  };
   if let Some(path_val) = build_augmented_path() {
     cmd.env("PATH", path_val);
   }

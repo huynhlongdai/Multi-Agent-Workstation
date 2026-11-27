@@ -108,6 +108,27 @@ export interface GroupThreadBinding {
 }
 
 export type ExternalAgentKind = "openai_api" | "local_cli";
+export type SandboxMode = "none" | "worktree" | "docker" | "wsl";
+export type ResourceKind = "secret" | "credential" | "link" | "snippet";
+
+export interface SharedResourceRecord {
+  id: string;
+  name: string;
+  kind: ResourceKind;
+  value: string;
+  username: string;
+  description: string;
+  sensitive: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface SandboxRuntimeStatus {
+  dockerAvailable: boolean;
+  dockerInfo: string;
+  wslAvailable: boolean;
+  wslInfo: string;
+}
 
 export interface ExternalAgentRecord {
   id: string;
@@ -119,6 +140,8 @@ export interface ExternalAgentRecord {
   command: string;
   args: string[];
   workdir: string | null;
+  sandboxMode?: SandboxMode;
+  sandboxTarget?: string | null;
   createdAtMs: number;
 }
 
@@ -174,6 +197,8 @@ export interface GroupChatRecord {
   workflowMode?: GroupWorkflowMode;
   maxRelayHops?: number;
   threadBindings?: GroupThreadBinding[];
+  linkedResourceIds?: string[];
+  reviewMaxRetries?: number;
 }
 
 export interface AccountPageError {
@@ -201,6 +226,7 @@ export interface ManagerSnapshot {
   groupChats: GroupChatRecord[];
   activeGroupId: string | null;
   externalAgents: ExternalAgentRecord[];
+  sharedResources?: SharedResourceRecord[];
   accountErrors?: AccountPageError[];
   officialRelayUrl?: string | null;
 }
