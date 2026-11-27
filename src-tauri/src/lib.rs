@@ -594,6 +594,8 @@ async fn upsert_external_agent(
   workdir: Option<String>,
   sandbox_mode: Option<SandboxMode>,
   sandbox_target: Option<String>,
+  sandbox_api_url: Option<String>,
+  sandbox_api_key: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以管理 API / CLI 成员".to_string());
@@ -611,8 +613,30 @@ async fn upsert_external_agent(
       workdir,
       sandbox_mode,
       sandbox_target,
+      sandbox_api_url,
+      sandbox_api_key,
     )
     .await
+}
+
+#[tauri::command]
+async fn test_cloud_sandbox_connection(
+  webview: tauri::Webview,
+  api_url: String,
+  api_key: String,
+) -> Result<String, String> {
+  if webview.label() != "manager" {
+    return Err("Only manager window can test cloud sandbox".to_string());
+  }
+  #[cfg(desktop)]
+  {
+    group_transport::test_cloud_sandbox_connection(&api_url, &api_key).await
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (api_url, api_key);
+    Err("Cloud sandbox test is desktop only".to_string())
+  }
 }
 
 #[tauri::command]
@@ -1055,6 +1079,7 @@ pub fn run() {
       delete_scheduled_job,
       run_scheduled_job_now,
       check_sandbox_runtime,
+      test_cloud_sandbox_connection,
       update_group_workflow,
       reset_group_thread_binding,
       get_site_adapters,

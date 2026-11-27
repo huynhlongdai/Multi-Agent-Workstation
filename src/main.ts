@@ -108,13 +108,18 @@ type ModalMode =
       workdirDraft: string;
       sandboxModeDraft: SandboxMode;
       sandboxTargetDraft: string;
+      sandboxApiUrlDraft: string;
+      sandboxApiKeyDraft: string;
       sandboxStatus?: SandboxRuntimeStatus | null;
+      cloudTestResult?: string | null;
       error?: string;
       saving?: boolean;
     }
   | {
       kind: "vault";
       editingId: string | null;
+      searchDraft: string;
+      filterKind: "all" | ResourceKind;
       nameDraft: string;
       kindDraft: ResourceKind;
       usernameDraft: string;
@@ -2131,9 +2136,28 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <option value="worktree" ${eModal.sandboxModeDraft === "worktree" ? "selected" : ""}>Isolated Worktree Folder</option>
               <option value="docker" ${eModal.sandboxModeDraft === "docker" ? "selected" : ""}>Docker Container (docker exec)</option>
               <option value="wsl" ${eModal.sandboxModeDraft === "wsl" ? "selected" : ""}>WSL2 Micro-VM (wsl.exe)</option>
+              <option value="cloud_api" ${eModal.sandboxModeDraft === "cloud_api" ? "selected" : ""}>Cloud BoxVM API (instabox / prized / novita)</option>
             </select>
-            <input id="ext-agent-sandbox-target-input" class="modal-input" maxlength="128" placeholder="${eModal.sandboxModeDraft === "docker" ? "Container Name (e.g. dev-box)" : eModal.sandboxModeDraft === "wsl" ? "WSL Distro (optional, e.g. Ubuntu)" : "Sandbox Target (for Docker/WSL)"}" value="${escapeHtml(eModal.sandboxTargetDraft)}" ${saving || eModal.sandboxModeDraft === "none" || eModal.sandboxModeDraft === "worktree" ? "disabled" : ""} />
+            <input id="ext-agent-sandbox-target-input" class="modal-input" maxlength="128" placeholder="${eModal.sandboxModeDraft === "docker" ? "Container Name (e.g. dev-box)" : eModal.sandboxModeDraft === "wsl" ? "WSL Distro (optional, e.g. Ubuntu)" : eModal.sandboxModeDraft === "cloud_api" ? "Sandbox / Box ID (optional)" : "Sandbox Target"}" value="${escapeHtml(eModal.sandboxTargetDraft)}" ${saving || eModal.sandboxModeDraft === "none" || eModal.sandboxModeDraft === "worktree" ? "disabled" : ""} />
           </div>
+          ${
+            eModal.sandboxModeDraft === "cloud_api"
+              ? `
+                <div class="preset-chips" style="margin:4px 0;">
+                  <button class="preset-chip" data-cloud-sandbox-preset="instabox" type="button" ${saving ? "disabled" : ""}>+ Instabox.sh</button>
+                  <button class="preset-chip" data-cloud-sandbox-preset="prized" type="button" ${saving ? "disabled" : ""}>+ Prized.dev</button>
+                  <button class="preset-chip" data-cloud-sandbox-preset="novita" type="button" ${saving ? "disabled" : ""}>+ Novita Sandbox</button>
+                  <button class="preset-chip" data-cloud-sandbox-preset="e2b" type="button" ${saving ? "disabled" : ""}>+ Custom API</button>
+                </div>
+                <div class="sync-inline-row">
+                  <input id="ext-agent-sandbox-url-input" class="modal-input" maxlength="320" placeholder="Sandbox Exec API URL (https://...)" value="${escapeHtml(eModal.sandboxApiUrlDraft)}" ${saving ? "disabled" : ""} />
+                  <input id="ext-agent-sandbox-key-input" class="modal-input" type="password" maxlength="512" placeholder="Sandbox API Key / Token" value="${escapeHtml(eModal.sandboxApiKeyDraft)}" ${saving ? "disabled" : ""} />
+                  <button id="ext-test-cloud-sandbox-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>Test API</button>
+                </div>
+                ${eModal.cloudTestResult ? `<div class="modal-hint">${escapeHtml(eModal.cloudTestResult)}</div>` : ""}
+              `
+              : ""
+          }
         `;
 
     return `
@@ -2172,38 +2196,52 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   if (modal.kind === "vault") {
     const vModal = modal;
     const saving = Boolean(vModal.saving);
-    const resources = state.sharedResources ?? [];
+    const allResources = state.sharedResources ?? [];
+    const query = vModal.searchDraft.trim().toLowerCase();
+    const resources = allResources.filter((r) => {
+      if (vModal.filterKind !== "all" && r.kind !== vModal.filterKind) return false;
+      if (!query) return true;
+      return (
+        r.name.toLowerCase().includes(query) ||
+        r.description.toLowerCase().includes(query) ||
+        r.username.toLowerCase().includes(query)
+      );
+    });
+    const activeGrp = state.activeGroupId
+      ? state.groupChats.find((g) => g.id === state.activeGroupId)
+      : null;
+
     const listHtml =
       resources.length === 0
-        ? `<div class="group-picker-empty">Your Resource &amp; Secret Vault is empty. Add GitHub tokens, test accounts, API keys, or links below to share across Agent Groups.</div>`
+        ? `<div class="group-picker-empty">${allResources.length === 0 ? "Your Resource &amp; Secret Vault is empty. Add GitHub tokens, test accounts, API keys, or links below." : "No matching resources found."}</div>`
         : resources
             .map((res) => {
               const revealed = Boolean(vModal.revealedIds[res.id]);
               const displayVal =
                 res.sensitive && !revealed
-                  ? "••••••••••••"
+                  ? "••••••••••••••••••••"
                   : res.value;
-              const metaLine = res.username
-                ? `${res.username} · ${displayVal}`
+              const valueBoxContent = res.username
+                ? `${res.username}  |  ${displayVal}`
                 : displayVal;
               return `
-                <div class="ext-agent-card">
-                  <div class="ext-agent-main">
-                    <div class="ext-agent-meta">
-                      <div class="ext-agent-name">
-                        <span>${escapeHtml(res.name)}</span>
-                        <span class="shortcut-pill">${escapeHtml(res.kind.toUpperCase())}</span>
-                      </div>
-                      <div class="ext-agent-sub">${escapeHtml(metaLine)}</div>
-                      ${res.description ? `<div class="modal-hint" style="margin:2px 0 0 0;">${escapeHtml(res.description)}</div>` : ""}
+                <div class="vault-card">
+                  <div class="vault-card-head">
+                    <div class="vault-card-title-row">
+                      <span class="vault-card-name">${escapeHtml(res.name)}</span>
+                      <span class="shortcut-pill">${escapeHtml(res.kind.toUpperCase())}</span>
+                      ${res.sensitive ? `<span class="notes-pill">Secret</span>` : ""}
+                    </div>
+                    <div class="vault-card-ops">
+                      ${activeGrp ? `<button class="mini-btn primary-text" data-vault-send-id="${escapeHtml(res.id)}" type="button" title="Insert into ${escapeHtml(activeGrp.name)} chat">📤 Send to Group</button>` : ""}
+                      ${res.sensitive ? `<button class="mini-btn" data-vault-reveal-id="${escapeHtml(res.id)}" type="button">${revealed ? "Hide" : "Show"}</button>` : ""}
+                      <button class="mini-btn" data-vault-copy-id="${escapeHtml(res.id)}" type="button">Copy</button>
+                      <button class="mini-btn" data-vault-edit-id="${escapeHtml(res.id)}" type="button" ${saving ? "disabled" : ""}>Edit</button>
+                      <button class="mini-btn danger-text" data-vault-delete-id="${escapeHtml(res.id)}" type="button" ${saving ? "disabled" : ""}>Delete</button>
                     </div>
                   </div>
-                  <div class="skill-card-ops">
-                    ${res.sensitive ? `<button class="mini-btn" data-vault-reveal-id="${escapeHtml(res.id)}" type="button">${revealed ? "Hide" : "Show"}</button>` : ""}
-                    <button class="mini-btn" data-vault-copy-id="${escapeHtml(res.id)}" type="button">Copy</button>
-                    <button class="mini-btn" data-vault-edit-id="${escapeHtml(res.id)}" type="button" ${saving ? "disabled" : ""}>Edit</button>
-                    <button class="mini-btn danger-text" data-vault-delete-id="${escapeHtml(res.id)}" type="button" ${saving ? "disabled" : ""}>Delete</button>
-                  </div>
+                  <div class="vault-value-box">${escapeHtml(valueBoxContent)}</div>
+                  ${res.description ? `<div class="vault-card-desc">${escapeHtml(res.description)}</div>` : ""}
                 </div>
               `;
             })
@@ -2212,9 +2250,20 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card group-knowledge-modal-card">
-          <div class="modal-title">🔑 Resource &amp; Secret Vault</div>
+          <div class="modal-title">🔑 Resource &amp; Secret Vault (${allResources.length})</div>
           <div class="modal-desc">Store GitHub tokens, accounts, connection links, and snippets securely (encrypted with AES-256-GCM on backup/sync). Share them directly in Agent Groups or inject as ENV vars into Box VM / CLI agents.</div>
-          <div class="ext-agent-list">${listHtml}</div>
+          <div class="vault-toolbar">
+            <input id="vault-search-input" class="modal-input vault-search-input" placeholder="Search vault by name, username, or note..." value="${escapeHtml(vModal.searchDraft)}" />
+            <div class="vault-filter-pills">
+              ${(["all", "secret", "credential", "link", "snippet"] as const)
+                .map(
+                  (fk) =>
+                    `<button class="mini-btn ${vModal.filterKind === fk ? "primary-text" : ""}" data-vault-filter="${fk}" type="button">${fk === "all" ? "All" : fk === "secret" ? "Secrets" : fk === "credential" ? "Accounts" : fk === "link" ? "Links" : "Snippets"}</button>`
+                )
+                .join("")}
+            </div>
+          </div>
+          <div class="vault-list">${listHtml}</div>
           <div class="skill-editor-box">
             <div class="ext-form-head">
               <span class="skill-editor-title">${vModal.editingId ? "Edit Resource" : "Add Resource / Secret"}</span>
@@ -2864,7 +2913,10 @@ async function openExternalAgentsModal(editAgent?: ExternalAgentRecord): Promise
     workdirDraft: editAgent?.workdir ?? "",
     sandboxModeDraft: editAgent?.sandboxMode ?? "none",
     sandboxTargetDraft: editAgent?.sandboxTarget ?? "",
+    sandboxApiUrlDraft: editAgent?.sandboxApiUrl ?? "",
+    sandboxApiKeyDraft: editAgent?.sandboxApiKey ?? "",
     sandboxStatus: null,
+    cloudTestResult: null,
   });
 }
 
@@ -2872,6 +2924,8 @@ async function openVaultModal(editRes?: SharedResourceRecord): Promise<void> {
   await setModal({
     kind: "vault",
     editingId: editRes?.id ?? null,
+    searchDraft: "",
+    filterKind: "all",
     nameDraft: editRes?.name ?? "",
     kindDraft: editRes?.kind ?? "secret",
     usernameDraft: editRes?.username ?? "",
@@ -5861,14 +5915,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       return;
     }
     const resources = state.sharedResources ?? [];
-    if (resources.length === 0) {
-      menu.innerHTML = `<div class="mention-item" data-res-open-vault="1">🔑 Vault is empty — Click to add resources</div>`;
+    const activeGrp = state.groupChats.find((g) => g.id === state.activeGroupId);
+    const linkedSet = new Set(activeGrp?.linkedResourceIds ?? []);
+    const sorted = [...resources].sort((a, b) => Number(linkedSet.has(b.id)) - Number(linkedSet.has(a.id)));
+    if (sorted.length === 0) {
+      menu.innerHTML = `<button class="group-mention-item" data-res-open-vault="1" type="button"><span>🔑 Vault is empty — Click to add resources</span><span class="mention-item-sub">Open Vault</span></button>`;
     } else {
-      menu.innerHTML = resources
-        .map(
-          (r) =>
-            `<button class="mention-item" data-insert-res-id="${escapeHtml(r.id)}" type="button"><b>${escapeHtml(r.name)}</b> <span style="opacity:0.7;">(${escapeHtml(r.kind)})</span></button>`
-        )
+      menu.innerHTML = sorted
+        .map((r) => {
+          const preview = r.sensitive ? "•••• (Secret)" : r.value.slice(0, 32);
+          const tag = linkedSet.has(r.id) ? `⭐ ${r.kind}` : r.kind;
+          return `<button class="group-mention-item" data-insert-res-id="${escapeHtml(r.id)}" type="button"><span><b>${escapeHtml(r.name)}</b> <span style="opacity:0.7;">${escapeHtml(preview)}</span></span><span class="mention-item-sub">${escapeHtml(tag)}</span></button>`;
+        })
         .join("");
     }
     menu.hidden = false;
@@ -6175,6 +6233,49 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
+  document.querySelector<HTMLInputElement>("#vault-search-input")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "vault") return;
+    modal.searchDraft = (ev.currentTarget as HTMLInputElement).value;
+    render();
+    const el = document.querySelector<HTMLInputElement>("#vault-search-input");
+    if (el) {
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    }
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-vault-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "vault") return;
+      modal.filterKind = (btn.dataset.vaultFilter as "all" | ResourceKind) ?? "all";
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-vault-send-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "vault") return;
+      const rid = btn.dataset.vaultSendId;
+      const res = (state.sharedResources ?? []).find((r) => r.id === rid);
+      if (!res) return;
+      const snippet =
+        res.kind === "credential"
+          ? `${res.name}: ${res.username} / ${res.value}`
+          : `${res.name}: ${res.value}`;
+      await setModal({ kind: "none" });
+      viewMode = "groups";
+      render();
+      const inputEl = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
+      if (inputEl) {
+        const cur = inputEl.value;
+        const sep = cur && !cur.endsWith("\n") && !cur.endsWith(" ") ? "\n" : "";
+        inputEl.value = `${cur}${sep}${snippet}`;
+        inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+        inputEl.focus();
+      }
+    });
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-vault-kind]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "vault" || modal.saving) return;
@@ -6353,6 +6454,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.workdirDraft = ext.workdir ?? "";
       modal.sandboxModeDraft = ext.sandboxMode ?? "none";
       modal.sandboxTargetDraft = ext.sandboxTarget ?? "";
+      modal.sandboxApiUrlDraft = ext.sandboxApiUrl ?? "";
+      modal.sandboxApiKeyDraft = ext.sandboxApiKey ?? "";
+      modal.cloudTestResult = null;
       modal.error = undefined;
       render();
     });
@@ -6423,9 +6527,49 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     render();
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-cloud-sandbox-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "external-agents" || modal.saving) return;
+      const p = btn.dataset.cloudSandboxPreset;
+      if (p === "instabox") {
+        modal.sandboxApiUrlDraft = "https://api.instabox.sh/v1/sandbox/exec";
+      } else if (p === "prized") {
+        modal.sandboxApiUrlDraft = "https://api.prized.dev/v1/sandbox/exec";
+      } else if (p === "novita") {
+        modal.sandboxApiUrlDraft = "https://api.novita.ai/v1/sandbox/exec";
+      } else {
+        modal.sandboxApiUrlDraft = "https://api.e2b.dev/v1/sandboxes/exec";
+      }
+      modal.cloudTestResult = null;
+      render();
+    });
+  });
+
+  document.querySelector("#ext-test-cloud-sandbox-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "external-agents" || modal.saving) return;
+    const currentModal = modal;
+    currentModal.cloudTestResult = "Testing connection...";
+    render();
+    try {
+      const msg = await invoke<string>("test_cloud_sandbox_connection", {
+        apiUrl: currentModal.sandboxApiUrlDraft.trim(),
+        apiKey: currentModal.sandboxApiKeyDraft.trim(),
+      });
+      if (modal === currentModal) {
+        currentModal.cloudTestResult = `✅ ${msg}`;
+        render();
+      }
+    } catch (err) {
+      if (modal === currentModal) {
+        currentModal.cloudTestResult = `❌ ${String(err)}`;
+        render();
+      }
+    }
+  });
+
   document
     .querySelectorAll<HTMLInputElement>(
-      "#ext-agent-name-input, #ext-agent-url-input, #ext-agent-key-input, #ext-agent-model-input, #ext-agent-cmd-input, #ext-agent-args-input, #ext-agent-workdir-input, #ext-agent-sandbox-target-input"
+      "#ext-agent-name-input, #ext-agent-url-input, #ext-agent-key-input, #ext-agent-model-input, #ext-agent-cmd-input, #ext-agent-args-input, #ext-agent-workdir-input, #ext-agent-sandbox-target-input, #ext-agent-sandbox-url-input, #ext-agent-sandbox-key-input"
     )
     .forEach((input) => {
       input.addEventListener("input", () => {
@@ -6438,6 +6582,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         else if (input.id === "ext-agent-args-input") modal.argsDraft = input.value;
         else if (input.id === "ext-agent-workdir-input") modal.workdirDraft = input.value;
         else if (input.id === "ext-agent-sandbox-target-input") modal.sandboxTargetDraft = input.value;
+        else if (input.id === "ext-agent-sandbox-url-input") modal.sandboxApiUrlDraft = input.value;
+        else if (input.id === "ext-agent-sandbox-key-input") modal.sandboxApiKeyDraft = input.value;
         if (modal.error) {
           modal.error = undefined;
           document.querySelector("#modal-error-box")?.remove();
@@ -6467,6 +6613,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         workdir: currentModal.workdirDraft.trim() || null,
         sandboxMode: currentModal.formKind === "local_cli" ? currentModal.sandboxModeDraft : "none",
         sandboxTarget: currentModal.formKind === "local_cli" ? (currentModal.sandboxTargetDraft.trim() || null) : null,
+        sandboxApiUrl: currentModal.formKind === "local_cli" && currentModal.sandboxModeDraft === "cloud_api" ? (currentModal.sandboxApiUrlDraft.trim() || null) : null,
+        sandboxApiKey: currentModal.formKind === "local_cli" && currentModal.sandboxModeDraft === "cloud_api" ? (currentModal.sandboxApiKeyDraft.trim() || null) : null,
       });
       if (saved && modal === currentModal) {
         currentModal.editingId = null;
@@ -6479,6 +6627,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         currentModal.workdirDraft = "";
         currentModal.sandboxModeDraft = "none";
         currentModal.sandboxTargetDraft = "";
+        currentModal.sandboxApiUrlDraft = "";
+        currentModal.sandboxApiKeyDraft = "";
+        currentModal.cloudTestResult = null;
       }
     } finally {
       currentModal.saving = false;

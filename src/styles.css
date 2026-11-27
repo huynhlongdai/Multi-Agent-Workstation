@@ -3398,12 +3398,13 @@ body,
 }
 
 .group-knowledge-modal-card {
-  width: 100%;
+  width: min(680px, 94vw);
+  max-width: 680px;
 }
 
 .knowledge-tabs {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));
   gap: 4px;
   padding: 3px;
   border-radius: 9px;
@@ -3878,6 +3879,100 @@ body,
 :root[data-theme="dark"] .ext-agent-card {
   background: rgba(15, 23, 42, 0.72);
   border-color: rgba(148, 163, 184, 0.2);
+}
+
+.vault-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.vault-search-input {
+  flex: 1 1 180px;
+  min-width: 150px;
+}
+
+.vault-filter-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.vault-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 250px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.vault-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--stage-bg);
+}
+
+:root[data-theme="dark"] .vault-card {
+  background: rgba(15, 23, 42, 0.72);
+  border-color: rgba(148, 163, 184, 0.2);
+}
+
+.vault-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vault-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.vault-card-name {
+  font-weight: 650;
+  font-size: 13px;
+  color: var(--text-main);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vault-card-ops {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.vault-value-box {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--list-bg);
+  border: 1px solid var(--border);
+  color: var(--text-main);
+  word-break: break-all;
+  white-space: pre-wrap;
+  max-height: 68px;
+  overflow-y: auto;
+}
+
+.vault-card-desc {
+  font-size: 11.5px;
+  color: var(--text-sub);
+  line-height: 1.35;
 }
 
 .member-category-group {

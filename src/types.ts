@@ -108,7 +108,7 @@ export interface GroupThreadBinding {
 }
 
 export type ExternalAgentKind = "openai_api" | "local_cli";
-export type SandboxMode = "none" | "worktree" | "docker" | "wsl";
+export type SandboxMode = "none" | "worktree" | "docker" | "wsl" | "cloud_api";
 export type ResourceKind = "secret" | "credential" | "link" | "snippet";
 export type TaskStatus = "todo" | "in_progress" | "review" | "done";
 export type TaskPriority = "low" | "medium" | "high" | "urgent";
@@ -169,6 +169,8 @@ export interface ExternalAgentRecord {
   workdir: string | null;
   sandboxMode?: SandboxMode;
   sandboxTarget?: string | null;
+  sandboxApiUrl?: string | null;
+  sandboxApiKey?: string | null;
   createdAtMs: number;
 }
 

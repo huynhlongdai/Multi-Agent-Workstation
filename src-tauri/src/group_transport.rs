@@ -34,6 +34,8 @@ pub fn normalize_external_agent_input(
   workdir: Option<&str>,
   sandbox_mode: SandboxMode,
   sandbox_target: Option<&str>,
+  sandbox_api_url: Option<&str>,
+  sandbox_api_key: Option<&str>,
   created_at_ms: Option<u64>,
 ) -> Result<ExternalAgentRecord, String> {
   let clean_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -82,6 +84,8 @@ pub fn normalize_external_agent_input(
         workdir: None,
         sandbox_mode: SandboxMode::None,
         sandbox_target: None,
+        sandbox_api_url: None,
+        sandbox_api_key: None,
         created_at_ms: created_at_ms.unwrap_or_else(now_ms),
       })
     }
@@ -110,6 +114,22 @@ pub fn normalize_external_agent_input(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(128).collect());
+      let clean_api_url = sandbox_api_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(320).collect::<String>());
+      if sandbox_mode == SandboxMode::CloudApi {
+        let Some(ref u) = clean_api_url else {
+          return Err("Cloud Sandbox API mode requires a Sandbox API URL (e.g. instabox.sh, prized.dev, novita.ai)".to_string());
+        };
+        if !u.starts_with("https://") && !u.starts_with("http://") {
+          return Err("Sandbox API URL must start with https:// or http://".to_string());
+        }
+      }
+      let clean_api_key = sandbox_api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(512).collect());
       Ok(ExternalAgentRecord {
         id: clean_id,
         kind,
@@ -122,6 +142,8 @@ pub fn normalize_external_agent_input(
         workdir: clean_workdir,
         sandbox_mode,
         sandbox_target: clean_target,
+        sandbox_api_url: clean_api_url,
+        sandbox_api_key: clean_api_key,
         created_at_ms: created_at_ms.unwrap_or_else(now_ms),
       })
     }
@@ -413,6 +435,103 @@ pub async fn check_sandbox_runtime() -> Value {
 }
 
 #[cfg(desktop)]
+pub async fn test_cloud_sandbox_connection(api_url: &str, api_key: &str) -> Result<String, String> {
+  let url = api_url.trim();
+  if url.is_empty() {
+    return Err("Sandbox API URL cannot be empty".to_string());
+  }
+  let client = reqwest::Client::builder()
+    .timeout(Duration::from_secs(12))
+    .build()
+    .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+  let mut req = client.get(url);
+  if !api_key.trim().is_empty() {
+    req = req.bearer_auth(api_key.trim());
+  }
+  match req.send().await {
+    Ok(resp) => {
+      let code = resp.status();
+      if code.is_success() || code.as_u16() == 405 || code.as_u16() == 404 {
+        Ok(format!("Reachable (HTTP {})", code.as_u16()))
+      } else if code.as_u16() == 401 || code.as_u16() == 403 {
+        Err(format!("Authentication failed (HTTP {}): Check API Key", code.as_u16()))
+      } else {
+        Ok(format!("Endpoint responded with HTTP {}", code.as_u16()))
+      }
+    }
+    Err(e) => Err(format!("Connection failed: {e}")),
+  }
+}
+
+#[cfg(desktop)]
+async fn execute_cloud_sandbox_turn<F>(
+  agent: &ExternalAgentRecord,
+  full_prompt: &str,
+  extra_env: &[(String, String)],
+  mut on_progress: F,
+) -> Result<String, String>
+where
+  F: FnMut(String),
+{
+  let api_url = agent
+    .sandbox_api_url
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| "Cloud Sandbox API URL is not configured".to_string())?;
+  let (final_args, _) = build_cli_args_and_stdin(&agent.args, full_prompt);
+  let mut env_map = serde_json::Map::new();
+  for (k, v) in extra_env {
+    env_map.insert(k.clone(), Value::String(v.clone()));
+  }
+  let payload = serde_json::json!({
+    "sandboxId": agent.sandbox_target,
+    "command": agent.command,
+    "args": final_args,
+    "prompt": full_prompt,
+    "workdir": agent.workdir,
+    "env": Value::Object(env_map),
+  });
+
+  on_progress(format!("Executing in Cloud Sandbox ({api_url})..."));
+
+  let client = reqwest::Client::builder()
+    .timeout(Duration::from_secs(120))
+    .build()
+    .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
+  let mut req = client.post(api_url).json(&payload);
+  if let Some(key) = agent.sandbox_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    req = req.bearer_auth(key);
+  }
+  let resp = req
+    .send()
+    .await
+    .map_err(|e| format!("Cloud Sandbox API request failed: {e}"))?;
+  let status = resp.status();
+  let body_text = resp
+    .text()
+    .await
+    .map_err(|e| format!("Failed to read Cloud Sandbox response: {e}"))?;
+  if !status.is_success() {
+    return Err(format!("Cloud Sandbox API error (HTTP {}): {}", status.as_u16(), body_text));
+  }
+  if let Ok(json_val) = serde_json::from_str::<Value>(&body_text) {
+    let extracted = json_val
+      .get("output")
+      .or_else(|| json_val.get("stdout"))
+      .or_else(|| json_val.get("result"))
+      .or_else(|| json_val.get("text"))
+      .or_else(|| json_val.get("message"))
+      .and_then(|v| v.as_str())
+      .map(|s| s.to_string());
+    if let Some(out) = extracted {
+      return Ok(out);
+    }
+  }
+  Ok(body_text)
+}
+
+#[cfg(desktop)]
 pub async fn execute_local_cli_turn<F>(
   agent: &ExternalAgentRecord,
   full_prompt: &str,
@@ -422,8 +541,12 @@ pub async fn execute_local_cli_turn<F>(
 where
   F: FnMut(String),
 {
+  if agent.sandbox_mode == SandboxMode::CloudApi {
+    return execute_cloud_sandbox_turn(agent, full_prompt, extra_env, on_progress).await;
+  }
   let (final_args, stdin_payload) = build_cli_args_and_stdin(&agent.args, full_prompt);
   let mut cmd = match agent.sandbox_mode {
+    SandboxMode::CloudApi => unreachable!(),
     SandboxMode::Docker => {
       let target = agent
         .sandbox_target

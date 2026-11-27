@@ -256,6 +256,7 @@ pub enum SandboxMode {
   Worktree,
   Docker,
   Wsl,
+  CloudApi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +288,10 @@ pub struct ExternalAgentRecord {
   pub sandbox_mode: SandboxMode,
   #[serde(default)]
   pub sandbox_target: Option<String>,
+  #[serde(default)]
+  pub sandbox_api_url: Option<String>,
+  #[serde(default)]
+  pub sandbox_api_key: Option<String>,
   #[serde(default)]
   pub created_at_ms: u64,
 }
@@ -864,11 +869,24 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         Some("worktree") => SandboxMode::Worktree,
         Some("docker") => SandboxMode::Docker,
         Some("wsl") => SandboxMode::Wsl,
+        Some("cloud_api") | Some("cloudapi") => SandboxMode::CloudApi,
         _ => SandboxMode::None,
       };
       let sandbox_target = ext_obj
         .get("sandboxTarget")
         .or_else(|| ext_obj.get("sandbox_target"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+      let sandbox_api_url = ext_obj
+        .get("sandboxApiUrl")
+        .or_else(|| ext_obj.get("sandbox_api_url"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+      let sandbox_api_key = ext_obj
+        .get("sandboxApiKey")
+        .or_else(|| ext_obj.get("sandbox_api_key"))
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -884,6 +902,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         workdir,
         sandbox_mode,
         sandbox_target,
+        sandbox_api_url,
+        sandbox_api_key,
         created_at_ms: ext_created,
       });
     }
