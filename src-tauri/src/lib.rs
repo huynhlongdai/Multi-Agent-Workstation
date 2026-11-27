@@ -15,7 +15,7 @@ use session_manager::{
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
   AccountKey, ExternalAgentKind, GroupMemberRole, GroupSharedSkill, GroupWorkflowMode,
-  ResourceKind, SandboxMode,
+  ResourceKind, SandboxMode, TaskPriority, TaskStatus,
 };
 use sync_bundle::{
   ExportSyncBundleResponse, LanSyncShareInfo, WebDavPushResult, WebDavTestResult,
@@ -664,6 +664,100 @@ async fn update_group_resources(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn upsert_group_task(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  id: Option<String>,
+  title: String,
+  description: String,
+  status: TaskStatus,
+  priority: TaskPriority,
+  assignee: Option<AccountKey>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("Only manager window can manage group tasks".to_string());
+  }
+  mgr
+    .upsert_group_task(group_id, id, title, description, status, priority, assignee)
+    .await
+}
+
+#[tauri::command]
+async fn delete_group_task(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  task_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("Only manager window can delete group tasks".to_string());
+  }
+  mgr.delete_group_task(group_id, task_id).await
+}
+
+#[tauri::command]
+async fn dispatch_group_task(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  task_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("Only manager window can dispatch group tasks".to_string());
+  }
+  mgr.dispatch_group_task(&app, group_id, task_id).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn upsert_scheduled_job(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: Option<String>,
+  name: String,
+  group_id: String,
+  prompt: String,
+  target_members: Vec<AccountKey>,
+  interval_mins: u32,
+  enabled: bool,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("Only manager window can manage scheduled jobs".to_string());
+  }
+  mgr
+    .upsert_scheduled_job(id, name, group_id, prompt, target_members, interval_mins, enabled)
+    .await
+}
+
+#[tauri::command]
+async fn delete_scheduled_job(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("Only manager window can delete scheduled jobs".to_string());
+  }
+  mgr.delete_scheduled_job(id).await
+}
+
+#[tauri::command]
+async fn run_scheduled_job_now(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("Only manager window can run scheduled jobs".to_string());
+  }
+  mgr.run_scheduled_job_now(&app, id).await
+}
+
+#[tauri::command]
 async fn check_sandbox_runtime(
   webview: tauri::Webview,
 ) -> Result<serde_json::Value, String> {
@@ -910,6 +1004,12 @@ pub fn run() {
         crate::extension_server::start_extension_server(app_for_ext, mgr_for_ext).await;
       });
 
+      let app_for_sched = app.handle().clone();
+      let mgr_for_sched = Arc::clone(&session_mgr);
+      tauri::async_runtime::spawn(async move {
+        mgr_for_sched.run_scheduler_loop(app_for_sched).await;
+      });
+
       Ok(())
     })
     .invoke_handler(tauri::generate_handler![
@@ -948,6 +1048,12 @@ pub fn run() {
       upsert_shared_resource,
       delete_shared_resource,
       update_group_resources,
+      upsert_group_task,
+      delete_group_task,
+      dispatch_group_task,
+      upsert_scheduled_job,
+      delete_scheduled_job,
+      run_scheduled_job_now,
       check_sandbox_runtime,
       update_group_workflow,
       reset_group_thread_binding,

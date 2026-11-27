@@ -12,6 +12,7 @@ import type {
   GroupChatRecord,
   GroupMemberRole,
   GroupSharedSkill,
+  GroupTaskRecord,
   GroupWorkflowMode,
   ImportSyncBundleResponse,
   InstallUpdateOutcome,
@@ -25,9 +26,12 @@ import type {
   SandboxMode,
   SandboxRuntimeStatus,
   ScanQrResult,
+  ScheduledJobRecord,
   SharedResourceRecord,
   SiteAdaptersSnapshot,
   SyncImportSummary,
+  TaskPriority,
+  TaskStatus,
   ThemeMode,
   UpdateCheckResult,
   UpdateProgressEvent,
@@ -118,6 +122,29 @@ type ModalMode =
       descDraft: string;
       sensitiveDraft: boolean;
       revealedIds: Record<string, boolean>;
+      error?: string;
+      saving?: boolean;
+    }
+  | {
+      kind: "group-tasks";
+      group: GroupChatRecord;
+      editingId: string | null;
+      titleDraft: string;
+      descDraft: string;
+      statusDraft: TaskStatus;
+      priorityDraft: TaskPriority;
+      assigneeDraft: string;
+      error?: string;
+      saving?: boolean;
+    }
+  | {
+      kind: "scheduler";
+      editingId: string | null;
+      nameDraft: string;
+      groupIdDraft: string;
+      promptDraft: string;
+      intervalMinsDraft: number;
+      enabledDraft: boolean;
       error?: string;
       saving?: boolean;
     }
@@ -1220,6 +1247,10 @@ async function callCommand(
         modal.kind === "external-agents") ||
       ((cmd === "upsert_shared_resource" || cmd === "delete_shared_resource") &&
         modal.kind === "vault") ||
+      ((cmd === "upsert_group_task" || cmd === "delete_group_task" || cmd === "dispatch_group_task") &&
+        modal.kind === "group-tasks") ||
+      ((cmd === "upsert_scheduled_job" || cmd === "delete_scheduled_job" || cmd === "run_scheduled_job_now") &&
+        modal.kind === "scheduler") ||
       (cmd === "update_group_resources" && modal.kind === "group-knowledge") ||
       (cmd === "update_app_settings" && modal.kind === "settings")
     ) {
@@ -1929,10 +1960,18 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 maxlength="120"
                 data-role-provider="${escapeHtml(m.providerId)}"
                 data-role-uuid="${escapeHtml(m.uuid)}"
-                placeholder="Role assignment (e.g., Frontend performance & UI review)"
+                placeholder="Role assignment (e.g., Architect, Developer, Reviewer)"
                 value="${escapeHtml(curRole)}"
                 ${saving ? "disabled" : ""}
               />
+              <div class="preset-chips" style="margin:4px 0;">
+                ${["Architect", "Developer", "Reviewer", "Researcher", "QA", "DevOps"]
+                  .map(
+                    (preset) =>
+                      `<button class="preset-chip" data-role-preset="${escapeHtml(preset)}" data-role-preset-provider="${escapeHtml(m.providerId)}" data-role-preset-uuid="${escapeHtml(m.uuid)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(preset)}</button>`
+                  )
+                  .join("")}
+              </div>
               ${bindingHtml}
             </div>
           `;
@@ -2212,6 +2251,191 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             </div>
           </div>
           ${vModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(vModal.error)}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>Done</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "group-tasks") {
+    const tModal = modal;
+    const saving = Boolean(tModal.saving);
+    const latestGroup = state.groupChats.find((g) => g.id === tModal.group.id) ?? tModal.group;
+    const tasks = latestGroup.tasks ?? [];
+    const memberOptions = latestGroup.members
+      .map((m) => {
+        const meta = resolveMemberMeta(state, m);
+        const role = (latestGroup.memberRoles ?? []).find((r) => sameAccountKey(r.member, m))?.role;
+        const val = `${m.providerId}|${m.uuid}`;
+        const label = role ? `${meta.alias} (${role})` : meta.alias;
+        return `<option value="${escapeHtml(val)}" ${tModal.assigneeDraft === val ? "selected" : ""}>${escapeHtml(label)}</option>`;
+      })
+      .join("");
+
+    const listHtml =
+      tasks.length === 0
+        ? `<div class="group-picker-empty">No tasks yet. Create a task below and dispatch it directly to any Agent in this group (Multica-style issue queue).</div>`
+        : tasks
+            .map((t) => {
+              const assigneeMeta = t.assignee ? resolveMemberMeta(state, t.assignee) : null;
+              const statusColors: Record<TaskStatus, string> = {
+                todo: "Todo",
+                in_progress: "In Progress",
+                review: "Review",
+                done: "Done",
+              };
+              return `
+                <div class="ext-agent-card">
+                  <div class="ext-agent-main">
+                    <div class="ext-agent-meta">
+                      <div class="ext-agent-name">
+                        <span>${escapeHtml(t.title)}</span>
+                        <span class="shortcut-pill">${escapeHtml(statusColors[t.status] ?? t.status)}</span>
+                        <span class="proxy-pill">${escapeHtml(t.priority.toUpperCase())}</span>
+                      </div>
+                      <div class="ext-agent-sub">${assigneeMeta ? `Assigned: @${escapeHtml(assigneeMeta.alias)}` : "Unassigned (All members)"}${t.description ? ` · ${escapeHtml(t.description.slice(0, 70))}` : ""}</div>
+                    </div>
+                  </div>
+                  <div class="skill-card-ops">
+                    <button class="mini-btn primary-text" data-task-dispatch-id="${escapeHtml(t.id)}" type="button" ${saving ? "disabled" : ""}>🚀 Dispatch</button>
+                    <button class="mini-btn" data-task-edit-id="${escapeHtml(t.id)}" type="button" ${saving ? "disabled" : ""}>Edit</button>
+                    <button class="mini-btn danger-text" data-task-delete-id="${escapeHtml(t.id)}" type="button" ${saving ? "disabled" : ""}>Delete</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("");
+
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card group-knowledge-modal-card">
+          <div class="modal-title">📋 Task Board · ${escapeHtml(latestGroup.name)}</div>
+          <div class="modal-desc">Track tasks/issues and dispatch them directly to assigned Agents in Group Chat.</div>
+          <div class="ext-agent-list">${listHtml}</div>
+          <div class="skill-editor-box">
+            <div class="ext-form-head">
+              <span class="skill-editor-title">${tModal.editingId ? "Edit Task" : "New Task"}</span>
+            </div>
+            <input id="task-title-input" class="modal-input" maxlength="160" placeholder="Task title (e.g. Implement OAuth login & unit tests)" value="${escapeHtml(tModal.titleDraft)}" ${saving ? "disabled" : ""} />
+            <textarea id="task-desc-input" class="modal-textarea compact-cookie-textarea" rows="2" placeholder="Task instructions, acceptance criteria, or context..." ${saving ? "disabled" : ""}>${escapeHtml(tModal.descDraft)}</textarea>
+            <div class="sync-inline-row">
+              <select id="task-status-select" class="modal-input" ${saving ? "disabled" : ""}>
+                <option value="todo" ${tModal.statusDraft === "todo" ? "selected" : ""}>Todo</option>
+                <option value="in_progress" ${tModal.statusDraft === "in_progress" ? "selected" : ""}>In Progress</option>
+                <option value="review" ${tModal.statusDraft === "review" ? "selected" : ""}>Review</option>
+                <option value="done" ${tModal.statusDraft === "done" ? "selected" : ""}>Done</option>
+              </select>
+              <select id="task-priority-select" class="modal-input" ${saving ? "disabled" : ""}>
+                <option value="low" ${tModal.priorityDraft === "low" ? "selected" : ""}>Low</option>
+                <option value="medium" ${tModal.priorityDraft === "medium" ? "selected" : ""}>Medium</option>
+                <option value="high" ${tModal.priorityDraft === "high" ? "selected" : ""}>High</option>
+                <option value="urgent" ${tModal.priorityDraft === "urgent" ? "selected" : ""}>Urgent</option>
+              </select>
+              <select id="task-assignee-select" class="modal-input" ${saving ? "disabled" : ""}>
+                <option value="">Unassigned (All)</option>
+                ${memberOptions}
+              </select>
+            </div>
+            <div class="skill-editor-actions">
+              ${tModal.editingId ? `<button id="task-cancel-edit-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>Cancel Edit</button>` : ""}
+              <button id="task-save-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>${saving ? "Saving..." : tModal.editingId ? "Update Task" : "+ Create Task"}</button>
+            </div>
+          </div>
+          ${tModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tModal.error)}</div>` : ""}
+          <div class="modal-footer">
+            <button id="modal-cancel-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>Done</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+  if (modal.kind === "scheduler") {
+    const sModal = modal;
+    const saving = Boolean(sModal.saving);
+    const jobs = state.scheduledJobs ?? [];
+    const groupOptions = state.groupChats
+      .map(
+        (g) =>
+          `<option value="${escapeHtml(g.id)}" ${sModal.groupIdDraft === g.id ? "selected" : ""}>${escapeHtml(g.name)}</option>`
+      )
+      .join("");
+
+    const listHtml =
+      jobs.length === 0
+        ? `<div class="group-picker-empty">No scheduled jobs yet. Set up an auto-message below to periodically trigger Agents (e.g. daily standup, repo check, or monitoring).</div>`
+        : jobs
+            .map((j) => {
+              const grp = state.groupChats.find((g) => g.id === j.groupId);
+              const grpName = grp ? grp.name : "Unknown Group";
+              const lastStr = j.lastRunMs ? new Date(j.lastRunMs).toLocaleTimeString() : "Never";
+              return `
+                <div class="ext-agent-card">
+                  <div class="ext-agent-main">
+                    <div class="ext-agent-meta">
+                      <div class="ext-agent-name">
+                        <span>${escapeHtml(j.name)}</span>
+                        <span class="shortcut-pill">${j.enabled ? "🟢 Active" : "⏸ Paused"}</span>
+                        <span class="proxy-pill">Every ${j.intervalMins}m</span>
+                      </div>
+                      <div class="ext-agent-sub">Group: ${escapeHtml(grpName)} · Runs: ${j.runCount} · Last: ${escapeHtml(lastStr)}</div>
+                      ${j.lastError ? `<div class="modal-hint" style="color:#ef4444;margin:2px 0 0 0;">Last error: ${escapeHtml(j.lastError)}</div>` : ""}
+                    </div>
+                  </div>
+                  <div class="skill-card-ops">
+                    <button class="mini-btn primary-text" data-sched-run-id="${escapeHtml(j.id)}" type="button" ${saving ? "disabled" : ""}>▶ Run Now</button>
+                    <button class="mini-btn" data-sched-edit-id="${escapeHtml(j.id)}" type="button" ${saving ? "disabled" : ""}>Edit</button>
+                    <button class="mini-btn danger-text" data-sched-delete-id="${escapeHtml(j.id)}" type="button" ${saving ? "disabled" : ""}>Delete</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("");
+
+    return `
+      <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
+        <div class="modal-card group-knowledge-modal-card">
+          <div class="modal-title">⏰ Auto-Message Scheduler</div>
+          <div class="modal-desc">Automatically send scheduled prompts to Agent Groups on a recurring interval while the app is running.</div>
+          <div class="ext-agent-list">${listHtml}</div>
+          <div class="skill-editor-box">
+            <div class="ext-form-head">
+              <span class="skill-editor-title">${sModal.editingId ? "Edit Schedule" : "New Scheduled Job"}</span>
+            </div>
+            <div class="sync-inline-row">
+              <input id="sched-name-input" class="modal-input" maxlength="80" placeholder="Job Name (e.g. Hourly Repo Check)" value="${escapeHtml(sModal.nameDraft)}" ${saving ? "disabled" : ""} />
+              <select id="sched-group-select" class="modal-input" ${saving ? "disabled" : ""}>
+                ${groupOptions || `<option value="">No Groups Available</option>`}
+              </select>
+            </div>
+            <textarea id="sched-prompt-input" class="modal-textarea compact-cookie-textarea" rows="2" placeholder="Auto-message prompt (use @MemberName to target specific agents)..." ${saving ? "disabled" : ""}>${escapeHtml(sModal.promptDraft)}</textarea>
+            <div class="preset-chips" style="margin:4px 0;">
+              ${[
+                { label: "5m", mins: 5 },
+                { label: "15m", mins: 15 },
+                { label: "1h", mins: 60 },
+                { label: "6h", mins: 360 },
+                { label: "24h", mins: 1440 },
+              ]
+                .map(
+                  (p) =>
+                    `<button class="preset-chip" data-sched-interval-preset="${p.mins}" type="button" ${saving ? "disabled" : ""}>Every ${p.label}</button>`
+                )
+                .join("")}
+            </div>
+            <div class="sync-inline-row">
+              <input id="sched-interval-input" class="modal-input" type="number" min="1" max="10080" placeholder="Interval (mins)" value="${sModal.intervalMinsDraft}" ${saving ? "disabled" : ""} />
+              <label class="modal-check-row" style="margin:0;">
+                <input id="sched-enabled-check" type="checkbox" ${sModal.enabledDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+                <span>Enabled</span>
+              </label>
+            </div>
+            <div class="skill-editor-actions">
+              ${sModal.editingId ? `<button id="sched-cancel-edit-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>Cancel Edit</button>` : ""}
+              <button id="sched-save-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""} ${state.groupChats.length === 0 ? "disabled" : ""}>${saving ? "Saving..." : sModal.editingId ? "Update Schedule" : "+ Add Schedule"}</button>
+            </div>
+          </div>
+          ${sModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(sModal.error)}</div>` : ""}
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>Done</button>
           </div>
@@ -2655,6 +2879,32 @@ async function openVaultModal(editRes?: SharedResourceRecord): Promise<void> {
     descDraft: editRes?.description ?? "",
     sensitiveDraft: editRes ? editRes.sensitive : true,
     revealedIds: {},
+  });
+}
+
+async function openGroupTasksModal(group: GroupChatRecord, editTask?: GroupTaskRecord): Promise<void> {
+  await setModal({
+    kind: "group-tasks",
+    group,
+    editingId: editTask?.id ?? null,
+    titleDraft: editTask?.title ?? "",
+    descDraft: editTask?.description ?? "",
+    statusDraft: editTask?.status ?? "todo",
+    priorityDraft: editTask?.priority ?? "medium",
+    assigneeDraft: editTask?.assignee ? `${editTask.assignee.providerId}|${editTask.assignee.uuid}` : "",
+  });
+}
+
+async function openSchedulerModal(stateSnap: ManagerSnapshot, editJob?: ScheduledJobRecord): Promise<void> {
+  const defaultGroupId = editJob?.groupId ?? stateSnap.activeGroupId ?? stateSnap.groupChats[0]?.id ?? "";
+  await setModal({
+    kind: "scheduler",
+    editingId: editJob?.id ?? null,
+    nameDraft: editJob?.name ?? "",
+    groupIdDraft: defaultGroupId,
+    promptDraft: editJob?.prompt ?? "",
+    intervalMinsDraft: editJob?.intervalMins ?? 60,
+    enabledDraft: editJob ? editJob.enabled : true,
   });
 }
 
@@ -3252,6 +3502,9 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             : `
           <button id="group-new-topic-btn" class="btn" type="button" title="Start a fresh topic with clean web sessions">New Topic</button>
           ${canPinRound ? `<button id="group-pin-round-btn" class="btn knowledge-btn" type="button" title="Summarize and append latest round replies to shared context">${ICON_PIN}<span>Save Round Summary</span></button>` : ""}
+          <button id="group-tasks-btn" class="btn" type="button" title="Group Task Board">📋 Tasks ${(activeGroup.tasks?.length ?? 0) > 0 ? `<span class="count-badge">${activeGroup.tasks?.length}</span>` : ""}</button>
+          <button id="group-roles-btn" class="btn" type="button" title="Assign Member Roles">🎭 Roles</button>
+          <button id="open-scheduler-btn" class="btn" type="button" title="Auto-Message Scheduler">⏰ Schedule</button>
           <button id="group-knowledge-btn" class="btn knowledge-btn" type="button">Shared Context &amp; Skills ${knowledgeCount > 0 ? `<span class="count-badge">${knowledgeCount}</span>` : ""}</button>
           <button id="group-edit-members-btn" class="btn" type="button">Edit Members</button>
           <button id="group-clear-msgs-btn" class="btn" type="button" ${activeGroup.messages.length === 0 ? "disabled" : ""}>Clear Messages</button>
@@ -3314,13 +3567,17 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                           workflowMode === "review" && activeTarget
                             ? `${selectedIdx + 1}·`
                             : "";
+                        const roleText = (activeGroup.memberRoles ?? []).find((r) =>
+                          sameAccountKey(r.member, m.key)
+                        )?.role;
+                        const roleTag = roleText ? ` · ${roleText}` : "";
                         return `
                           <button
                             class="group-target-chip ${activeTarget ? "active" : ""}"
                             data-group-target-provider="${escapeHtml(m.key.providerId)}"
                             data-group-target-uuid="${escapeHtml(m.key.uuid)}"
                             type="button"
-                          >${orderPrefix}@${escapeHtml(m.alias)}</button>
+                          >${orderPrefix}@${escapeHtml(m.alias)}${escapeHtml(roleTag)}</button>
                         `;
                       })
                       .join("")}
@@ -3447,6 +3704,15 @@ function render(): void {
             >
               <span style="font-size:15px;line-height:1;">🔑</span>
               <span class="rail-util-label">Vault</span>
+            </button>
+            <button
+              id="open-scheduler-sidebar-btn"
+              class="rail-util-btn"
+              title="Auto-Message Scheduler"
+              type="button"
+            >
+              <span style="font-size:15px;line-height:1;">⏰</span>
+              <span class="rail-util-label">Auto</span>
             </button>
             <button
               id="sync-btn"
@@ -3608,6 +3874,30 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       await openGroupKnowledgeModal(activeGroup);
     }
   });
+
+  document.querySelector("#group-roles-btn")?.addEventListener("click", async () => {
+    const activeGroup = state.activeGroupId
+      ? state.groupChats.find((g) => g.id === state.activeGroupId)
+      : undefined;
+    if (activeGroup) {
+      await openGroupKnowledgeModal(activeGroup, "roles");
+    }
+  });
+
+  document.querySelector("#group-tasks-btn")?.addEventListener("click", async () => {
+    const activeGroup = state.activeGroupId
+      ? state.groupChats.find((g) => g.id === state.activeGroupId)
+      : undefined;
+    if (activeGroup) {
+      await openGroupTasksModal(activeGroup);
+    }
+  });
+
+  const handleOpenScheduler = async () => {
+    await openSchedulerModal(state);
+  };
+  document.querySelector("#open-scheduler-btn")?.addEventListener("click", handleOpenScheduler);
+  document.querySelector("#open-scheduler-sidebar-btn")?.addEventListener("click", handleOpenScheduler);
 
   document.querySelectorAll<HTMLButtonElement>("[data-pin-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -5607,6 +5897,284 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  document.querySelectorAll<HTMLButtonElement>("[data-role-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "group-knowledge" || modal.saving) return;
+      const preset = btn.dataset.rolePreset ?? "";
+      const pid = btn.dataset.rolePresetProvider;
+      const uuid = btn.dataset.rolePresetUuid;
+      if (!pid || !uuid) return;
+      const idx = modal.rolesDraft.findIndex((r) => r.member.providerId === pid && r.member.uuid === uuid);
+      if (idx >= 0) {
+        modal.rolesDraft[idx].role = preset;
+      } else {
+        modal.rolesDraft.push({ member: { providerId: pid, uuid }, role: preset });
+      }
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-task-dispatch-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "group-tasks" || modal.saving) return;
+      const tid = btn.dataset.taskDispatchId;
+      if (!tid) return;
+      const currentModal = modal;
+      currentModal.saving = true;
+      currentModal.error = undefined;
+      render();
+      try {
+        const ok = await callCommand("dispatch_group_task", {
+          groupId: currentModal.group.id,
+          taskId: tid,
+        });
+        if (ok && modal === currentModal) {
+          await setModal({ kind: "none" });
+        }
+      } finally {
+        if (modal === currentModal) {
+          currentModal.saving = false;
+          render();
+        }
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-task-edit-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "group-tasks" || modal.saving) return;
+      const tid = btn.dataset.taskEditId;
+      const currentModal = modal;
+      const grp = state.groupChats.find((g) => g.id === currentModal.group.id) ?? currentModal.group;
+      const t = (grp.tasks ?? []).find((x) => x.id === tid);
+      if (!t) return;
+      modal.editingId = t.id;
+      modal.titleDraft = t.title;
+      modal.descDraft = t.description;
+      modal.statusDraft = t.status;
+      modal.priorityDraft = t.priority;
+      modal.assigneeDraft = t.assignee ? `${t.assignee.providerId}|${t.assignee.uuid}` : "";
+      modal.error = undefined;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-task-delete-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "group-tasks" || modal.saving) return;
+      const tid = btn.dataset.taskDeleteId;
+      if (!tid) return;
+      const currentModal = modal;
+      currentModal.saving = true;
+      currentModal.error = undefined;
+      render();
+      try {
+        await callCommand("delete_group_task", { groupId: currentModal.group.id, taskId: tid });
+        if (modal === currentModal && currentModal.editingId === tid) {
+          currentModal.editingId = null;
+          currentModal.titleDraft = "";
+          currentModal.descDraft = "";
+        }
+      } finally {
+        currentModal.saving = false;
+        render();
+      }
+    });
+  });
+
+  document.querySelector("#task-cancel-edit-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "group-tasks" || modal.saving) return;
+    modal.editingId = null;
+    modal.titleDraft = "";
+    modal.descDraft = "";
+    modal.error = undefined;
+    render();
+  });
+
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("#task-title-input, #task-desc-input").forEach((el) => {
+    el.addEventListener("input", () => {
+      if (modal.kind !== "group-tasks") return;
+      if (el.id === "task-title-input") modal.titleDraft = el.value;
+      else if (el.id === "task-desc-input") modal.descDraft = el.value;
+    });
+  });
+
+  document.querySelector<HTMLSelectElement>("#task-status-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "group-tasks") return;
+    modal.statusDraft = (ev.currentTarget as HTMLSelectElement).value as TaskStatus;
+  });
+
+  document.querySelector<HTMLSelectElement>("#task-priority-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "group-tasks") return;
+    modal.priorityDraft = (ev.currentTarget as HTMLSelectElement).value as TaskPriority;
+  });
+
+  document.querySelector<HTMLSelectElement>("#task-assignee-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "group-tasks") return;
+    modal.assigneeDraft = (ev.currentTarget as HTMLSelectElement).value;
+  });
+
+  document.querySelector("#task-save-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "group-tasks" || modal.saving) return;
+    const currentModal = modal;
+    currentModal.saving = true;
+    currentModal.error = undefined;
+    render();
+    try {
+      let assignee: AccountKey | null = null;
+      if (currentModal.assigneeDraft.includes("|")) {
+        const [providerId, uuid] = currentModal.assigneeDraft.split("|");
+        if (providerId && uuid) assignee = { providerId, uuid };
+      }
+      const saved = await callCommand("upsert_group_task", {
+        groupId: currentModal.group.id,
+        id: currentModal.editingId,
+        title: currentModal.titleDraft.trim(),
+        description: currentModal.descDraft.trim(),
+        status: currentModal.statusDraft,
+        priority: currentModal.priorityDraft,
+        assignee,
+      });
+      if (saved && modal === currentModal) {
+        currentModal.editingId = null;
+        currentModal.titleDraft = "";
+        currentModal.descDraft = "";
+      }
+    } finally {
+      currentModal.saving = false;
+      render();
+    }
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-sched-run-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "scheduler" || modal.saving) return;
+      const jid = btn.dataset.schedRunId;
+      if (!jid) return;
+      const currentModal = modal;
+      currentModal.saving = true;
+      currentModal.error = undefined;
+      render();
+      try {
+        const ok = await callCommand("run_scheduled_job_now", { id: jid });
+        if (ok && modal === currentModal) {
+          await setModal({ kind: "none" });
+        }
+      } finally {
+        if (modal === currentModal) {
+          currentModal.saving = false;
+          render();
+        }
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-sched-edit-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "scheduler" || modal.saving) return;
+      const jid = btn.dataset.schedEditId;
+      const job = (state.scheduledJobs ?? []).find((j) => j.id === jid);
+      if (!job) return;
+      modal.editingId = job.id;
+      modal.nameDraft = job.name;
+      modal.groupIdDraft = job.groupId;
+      modal.promptDraft = job.prompt;
+      modal.intervalMinsDraft = job.intervalMins;
+      modal.enabledDraft = job.enabled;
+      modal.error = undefined;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-sched-delete-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "scheduler" || modal.saving) return;
+      const jid = btn.dataset.schedDeleteId;
+      if (!jid) return;
+      const currentModal = modal;
+      currentModal.saving = true;
+      currentModal.error = undefined;
+      render();
+      try {
+        await callCommand("delete_scheduled_job", { id: jid });
+        if (modal === currentModal && currentModal.editingId === jid) {
+          currentModal.editingId = null;
+          currentModal.nameDraft = "";
+          currentModal.promptDraft = "";
+        }
+      } finally {
+        currentModal.saving = false;
+        render();
+      }
+    });
+  });
+
+  document.querySelector("#sched-cancel-edit-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "scheduler" || modal.saving) return;
+    modal.editingId = null;
+    modal.nameDraft = "";
+    modal.promptDraft = "";
+    modal.error = undefined;
+    render();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-sched-interval-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "scheduler" || modal.saving) return;
+      const mins = Number(btn.dataset.schedIntervalPreset ?? "60");
+      if (mins >= 1) {
+        modal.intervalMinsDraft = mins;
+        render();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("#sched-name-input, #sched-prompt-input, #sched-interval-input").forEach((el) => {
+    el.addEventListener("input", () => {
+      if (modal.kind !== "scheduler") return;
+      if (el.id === "sched-name-input") modal.nameDraft = el.value;
+      else if (el.id === "sched-prompt-input") modal.promptDraft = el.value;
+      else if (el.id === "sched-interval-input") modal.intervalMinsDraft = Math.max(1, Number(el.value) || 60);
+    });
+  });
+
+  document.querySelector<HTMLSelectElement>("#sched-group-select")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "scheduler") return;
+    modal.groupIdDraft = (ev.currentTarget as HTMLSelectElement).value;
+  });
+
+  document.querySelector<HTMLInputElement>("#sched-enabled-check")?.addEventListener("change", (ev) => {
+    if (modal.kind !== "scheduler") return;
+    modal.enabledDraft = (ev.currentTarget as HTMLInputElement).checked;
+  });
+
+  document.querySelector("#sched-save-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "scheduler" || modal.saving) return;
+    const currentModal = modal;
+    currentModal.saving = true;
+    currentModal.error = undefined;
+    render();
+    try {
+      const saved = await callCommand("upsert_scheduled_job", {
+        id: currentModal.editingId,
+        name: currentModal.nameDraft.trim(),
+        groupId: currentModal.groupIdDraft,
+        prompt: currentModal.promptDraft.trim(),
+        targetMembers: [],
+        intervalMins: currentModal.intervalMinsDraft,
+        enabled: currentModal.enabledDraft,
+      });
+      if (saved && modal === currentModal) {
+        currentModal.editingId = null;
+        currentModal.nameDraft = "";
+        currentModal.promptDraft = "";
+      }
+    } finally {
+      currentModal.saving = false;
+      render();
+    }
+  });
+
   document.querySelectorAll<HTMLButtonElement>("[data-vault-kind]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "vault" || modal.saving) return;
@@ -5995,6 +6563,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         modal.kind === "group-knowledge" ||
         modal.kind === "external-agents" ||
         modal.kind === "vault" ||
+        modal.kind === "group-tasks" ||
+        modal.kind === "scheduler" ||
         modal.kind === "settings") &&
       modal.saving
     ) {
@@ -6283,6 +6853,8 @@ async function bootstrap(): Promise<void> {
         !(modal.kind === "group-knowledge" && modal.saving) &&
         !(modal.kind === "external-agents" && modal.saving) &&
         !(modal.kind === "vault" && modal.saving) &&
+        !(modal.kind === "group-tasks" && modal.saving) &&
+        !(modal.kind === "scheduler" && modal.saving) &&
         !(modal.kind === "settings" && modal.saving) &&
         !(
           modal.kind === "sync" &&

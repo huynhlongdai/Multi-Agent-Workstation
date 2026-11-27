@@ -110,6 +110,33 @@ export interface GroupThreadBinding {
 export type ExternalAgentKind = "openai_api" | "local_cli";
 export type SandboxMode = "none" | "worktree" | "docker" | "wsl";
 export type ResourceKind = "secret" | "credential" | "link" | "snippet";
+export type TaskStatus = "todo" | "in_progress" | "review" | "done";
+export type TaskPriority = "low" | "medium" | "high" | "urgent";
+
+export interface GroupTaskRecord {
+  id: string;
+  title: string;
+  description: string;
+  status: TaskStatus;
+  priority: TaskPriority;
+  assignee: AccountKey | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface ScheduledJobRecord {
+  id: string;
+  name: string;
+  groupId: string;
+  prompt: string;
+  targetMembers: AccountKey[];
+  intervalMins: number;
+  enabled: boolean;
+  lastRunMs: number | null;
+  nextRunMs: number;
+  runCount: number;
+  lastError: string | null;
+}
 
 export interface SharedResourceRecord {
   id: string;
@@ -199,6 +226,7 @@ export interface GroupChatRecord {
   threadBindings?: GroupThreadBinding[];
   linkedResourceIds?: string[];
   reviewMaxRetries?: number;
+  tasks?: GroupTaskRecord[];
 }
 
 export interface AccountPageError {
@@ -227,6 +255,7 @@ export interface ManagerSnapshot {
   activeGroupId: string | null;
   externalAgents: ExternalAgentRecord[];
   sharedResources?: SharedResourceRecord[];
+  scheduledJobs?: ScheduledJobRecord[];
   accountErrors?: AccountPageError[];
   officialRelayUrl?: string | null;
 }

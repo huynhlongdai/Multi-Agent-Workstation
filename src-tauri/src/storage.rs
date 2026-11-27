@@ -357,6 +357,74 @@ pub struct GroupChatRecord {
   pub linked_resource_ids: Vec<String>,
   #[serde(default)]
   pub review_max_retries: u8,
+  #[serde(default)]
+  pub tasks: Vec<GroupTaskRecord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+  #[default]
+  Todo,
+  InProgress,
+  Review,
+  Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPriority {
+  Low,
+  #[default]
+  Medium,
+  High,
+  Urgent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupTaskRecord {
+  pub id: String,
+  pub title: String,
+  #[serde(default)]
+  pub description: String,
+  #[serde(default)]
+  pub status: TaskStatus,
+  #[serde(default)]
+  pub priority: TaskPriority,
+  #[serde(default)]
+  pub assignee: Option<AccountKey>,
+  #[serde(default)]
+  pub created_at_ms: u64,
+  #[serde(default)]
+  pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledJobRecord {
+  pub id: String,
+  pub name: String,
+  pub group_id: String,
+  pub prompt: String,
+  #[serde(default)]
+  pub target_members: Vec<AccountKey>,
+  #[serde(default = "default_schedule_interval")]
+  pub interval_mins: u32,
+  #[serde(default = "default_true")]
+  pub enabled: bool,
+  #[serde(default)]
+  pub last_run_ms: Option<u64>,
+  #[serde(default)]
+  pub next_run_ms: u64,
+  #[serde(default)]
+  pub run_count: u32,
+  #[serde(default)]
+  pub last_error: Option<String>,
+}
+
+fn default_schedule_interval() -> u32 {
+  60
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -373,6 +441,8 @@ pub struct AccountsStoreFile {
   #[serde(default)]
   pub shared_resources: Vec<SharedResourceRecord>,
   #[serde(default)]
+  pub scheduled_jobs: Vec<ScheduledJobRecord>,
+  #[serde(default)]
   pub settings: AppSettings,
 }
 
@@ -386,6 +456,7 @@ impl Default for AccountsStoreFile {
       group_chats: Vec::new(),
       external_agents: Vec::new(),
       shared_resources: Vec::new(),
+      scheduled_jobs: Vec::new(),
       settings: AppSettings::default(),
     }
   }
@@ -1186,6 +1257,18 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .map(|n| n.min(3) as u8)
         .unwrap_or(0);
 
+      let tasks = item_obj
+        .get("tasks")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+          arr
+            .iter()
+            .filter_map(|tv| serde_json::from_value::<GroupTaskRecord>(tv.clone()).ok())
+            .filter(|t| !t.id.trim().is_empty() && !t.title.trim().is_empty())
+            .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
       group_chats.push(GroupChatRecord {
         id,
         name,
@@ -1200,6 +1283,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         thread_bindings,
         linked_resource_ids,
         review_max_retries,
+        tasks,
       });
     }
   }
@@ -1219,6 +1303,21 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     }
   }
 
+  let mut scheduled_jobs = Vec::new();
+  if let Some(job_arr) = obj
+    .get("scheduledJobs")
+    .or_else(|| obj.get("scheduled_jobs"))
+    .and_then(|v| v.as_array())
+  {
+    for job_val in job_arr {
+      if let Ok(job) = serde_json::from_value::<ScheduledJobRecord>(job_val.clone()) {
+        if !job.id.trim().is_empty() && !job.name.trim().is_empty() && !job.group_id.trim().is_empty() {
+          scheduled_jobs.push(job);
+        }
+      }
+    }
+  }
+
   Ok((
     AccountsStoreFile {
       version: STORE_VERSION,
@@ -1228,6 +1327,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       group_chats,
       external_agents,
       shared_resources,
+      scheduled_jobs,
       settings,
     },
     dirty,
