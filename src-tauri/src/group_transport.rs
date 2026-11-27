@@ -499,7 +499,10 @@ where
     .timeout(Duration::from_secs(120))
     .build()
     .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
-  let mut req = client.post(api_url).json(&payload);
+  let mut req = client
+    .post(api_url)
+    .header("Content-Type", "application/json")
+    .body(payload.to_string());
   if let Some(key) = agent.sandbox_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
     req = req.bearer_auth(key);
   }

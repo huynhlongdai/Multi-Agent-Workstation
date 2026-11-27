@@ -10526,7 +10526,6 @@ impl SessionManager {
         linked_resource_ids: Vec::new(),
         review_max_retries: 0,
         tasks: Vec::new(),
-      tasks: Vec::new(),
       };
       let new_id = record.id.clone();
       locked.store.group_chats.push(record);
@@ -15031,7 +15030,6 @@ mod tests {
         linked_resource_ids: Vec::new(),
         review_max_retries: 0,
         tasks: Vec::new(),
-      tasks: Vec::new(),
       });
     }
 
@@ -15449,7 +15447,6 @@ mod tests {
         linked_resource_ids: Vec::new(),
         review_max_retries: 0,
         tasks: Vec::new(),
-      tasks: Vec::new(),
       }],
       external_agents: Vec::new(),
       shared_resources: Vec::new(),
