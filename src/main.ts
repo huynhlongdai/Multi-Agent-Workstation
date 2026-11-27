@@ -3231,7 +3231,6 @@ function renderGroupMiddleContent(state: ManagerSnapshot, provider: ProviderInfo
         ${state.groupChats.length > 0 ? `<span class="count-badge">${state.groupChats.length}</span>` : ""}
       </div>
       <div class="header-actions">
-        <button id="open-vault-btn" class="icon-btn ext-header-btn" type="button" title="Resource &amp; Secret Vault">🔑 Vault${(state.sharedResources?.length ?? 0) > 0 ? ` (${state.sharedResources?.length})` : ""}</button>
         <button id="manage-external-agents-btn" class="icon-btn ext-header-btn" type="button" title="Manage OpenAI API &amp; Local CLI / Box VM members">API/CLI${extCount > 0 ? ` (${extCount})` : ""}</button>
         <button id="create-group-btn" class="icon-btn primary" type="button">+ Create Group</button>
       </div>
@@ -3558,8 +3557,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           ${canPinRound ? `<button id="group-pin-round-btn" class="btn knowledge-btn" type="button" title="Summarize and append latest round replies to shared context">${ICON_PIN}<span>Save Round Summary</span></button>` : ""}
           <button id="group-tasks-btn" class="btn" type="button" title="Group Task Board">📋 Tasks ${(activeGroup.tasks?.length ?? 0) > 0 ? `<span class="count-badge">${activeGroup.tasks?.length}</span>` : ""}</button>
           <button id="group-roles-btn" class="btn" type="button" title="Assign Member Roles">🎭 Roles</button>
-          <button id="open-scheduler-btn" class="btn" type="button" title="Auto-Message Scheduler">⏰ Schedule</button>
-          <button id="group-knowledge-btn" class="btn knowledge-btn" type="button">Shared Context &amp; Skills ${knowledgeCount > 0 ? `<span class="count-badge">${knowledgeCount}</span>` : ""}</button>
+          <button id="group-knowledge-btn" class="btn knowledge-btn" type="button">Context &amp; Skills ${knowledgeCount > 0 ? `<span class="count-badge">${knowledgeCount}</span>` : ""}</button>
           <button id="group-edit-members-btn" class="btn" type="button">Edit Members</button>
           <button id="group-clear-msgs-btn" class="btn" type="button" ${activeGroup.messages.length === 0 ? "disabled" : ""}>Clear Messages</button>
             `}

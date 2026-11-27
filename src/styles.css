@@ -2734,8 +2734,10 @@ body,
 .group-header-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: 1 1 auto;
 }
 
 .group-messages {
@@ -3398,13 +3400,13 @@ body,
 }
 
 .group-knowledge-modal-card {
-  width: min(680px, 94vw);
-  max-width: 680px;
+  width: 100%;
+  max-width: 100%;
 }
 
 .knowledge-tabs {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(90px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   padding: 3px;
   border-radius: 9px;
@@ -3951,6 +3953,7 @@ body,
 .vault-card-ops {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
   flex-shrink: 0;
 }
@@ -4293,11 +4296,13 @@ body,
 .sync-inline-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .sync-inline-row .modal-input {
-  flex: 1;
+  flex: 1 1 110px;
+  min-width: 0;
   margin: 0;
 }
 
